@@ -1,0 +1,13 @@
+.env
+.env.bak*
+__pycache__/
+*.pyc
+venv/
+*.log
+*.csv
+*.json
+backtest_results/
+charts/
+charts_5pct_stop/
+deploy/*.bak*
+live_kite_api_paper_trading.py.bak*
