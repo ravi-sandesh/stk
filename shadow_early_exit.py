@@ -244,7 +244,10 @@ class TradeShadowState:
 
     def on_tick(self, ts: datetime, spot: float, prem: float) -> None:
         elapsed_min = (ts - self.entry_dt).total_seconds() / 60.0
-        ret_pct = (prem - self.entry_premium) / self.entry_premium * 100.0
+        if self.entry_premium is None or self.entry_premium == 0:
+            ret_pct = 0.0
+        else:
+            ret_pct = (prem - self.entry_premium) / self.entry_premium * 100.0
 
         # --- ATR-normalized scale trigger (price-based) ---
         if (not self.atr_trigger_hit and self.atr_trigger_px is not None
@@ -381,7 +384,7 @@ class ShadowEarlyExitTracker:
             body_ratio_hi=body_ratio_hi,
             break_atr_hi=break_atr_hi,
         )
-        st.set_entry_spot(entry_spot if entry_spot is not None else entry_premium)
+        st.set_entry_spot(entry_spot)
         st.set_spot_atr(spot_atr)
 
         # --- Indicator 6: IV at entry ---
