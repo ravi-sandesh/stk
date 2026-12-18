@@ -416,23 +416,63 @@ def build_report(target_day: date, capital: float, all_dates: bool = False) -> s
 
     # Daily detail (if not all dates)
     if not all_dates and not combined_df.empty:
-        lines.append("TRADE-LEVEL DETAIL (today)")
-        lines.append("-" * 88)
+        lines.append("TRADE-LEVEL DETAIL — ENTRY / EXIT / STOP-LOSS PARAMETERS (today)")
+        lines.append("-" * 130)
         detail = combined_df.sort_values("exit_time")
-        det_header = ["Time", "Exp", "Index", "Type", "Entry", "Exit", "Net P&L", "R", "Exit reason"]
-        det_widths = [16, 6, 10, 6, 8, 8, 12, 7, 30]
-        lines.append("".join(h.ljust(w) for h, w in zip(det_header, det_widths)))
-        lines.append("-" * 88)
+
+        # Header row (wide table)
+        det_header = [
+            ("Exit Time", 15), ("Exp", 5), ("Index", 9), ("Type", 4),
+            ("Entry Prem", 9), ("Stop Loss", 9), ("Target", 9), ("Scale Trig", 9),
+            ("Exit Prem", 9), ("Net P&L", 11), ("R", 7), ("Max Fav", 9), ("Max Adv", 9),
+            ("Body", 6), ("Prem/ATR", 8), ("ADX", 6), ("Scaled", 7), ("Exit Reason", 26)
+        ]
+        det_widths = [w for _, w in det_header]
+        header_cells = [h for h, _ in det_header]
+        lines.append("".join(h.ljust(w) for h, w in zip(header_cells, det_widths)))
+        lines.append("-" * 130)
+
         for _, r in detail.iterrows():
             t = str(r["exit_time"])[11:19] if pd.notna(r["exit_time"]) else "n/a"
-            reason = str(r.get("exit_reason", ""))[:28]
+            reason = str(r.get("exit_reason", ""))[:25]
             net_r = r.get("net_r", np.nan)
             net_r_str = f"{net_r:+.2f}R" if pd.notna(net_r) else "n/a"
-            line = (f"{t:<16} {str(r['tag'])[:5]:<6} {str(r['index'])[:9]:<10} "
-                    f"{str(r['option_type'])[:5]:<6} {r['entry_premium']:>7.0f} "
-                    f"{r['exit_premium']:>7.0f} {r['net_pnl']:>+10,.0f} "
-                    f"{net_r_str:<7} {reason}")
+
+            entry_prem = r.get("entry_premium", np.nan)
+            stop_loss = r.get("stop_initial", r.get("stop_loss", np.nan))
+            target = r.get("target_price", np.nan)
+            scale_trig = r.get("scale_trigger_price", np.nan)
+            exit_prem = r.get("exit_premium", np.nan)
+            net_pnl = r.get("net_pnl", np.nan)
+            max_fav = r.get("max_favorable", np.nan)
+            max_adv = r.get("max_adverse", np.nan)
+            body_ratio = r.get("body_ratio", np.nan)
+            prem_atr = r.get("premium_atr", np.nan)
+            adx_val = r.get("adx", np.nan)
+            scaled = "YES" if r.get("scaled", False) else "no"
+
+            def fmt(x, dec=0, sign=False):
+                if pd.isna(x):
+                    return "n/a"
+                if dec > 0:
+                    return f"{x:>{dec}.{dec}f}"
+                return f"{x:+,.0f}" if sign else f"{x:>,.0f}"
+
+            line = (f"{t:<15} {str(r['tag'])[:4]:<5} {str(r['index'])[:8]:<9} "
+                    f"{str(r['option_type'])[:3]:<4} "
+                    f"{fmt(entry_prem):>9} {fmt(stop_loss):>9} {fmt(target):>9} {fmt(scale_trig):>9} "
+                    f"{fmt(exit_prem):>9} {fmt(net_pnl, sign=True):>11} {net_r_str:<7} "
+                    f"{fmt(max_fav):>9} {fmt(max_adv):>9} "
+                    f"{fmt(body_ratio, 2):>6} {fmt(prem_atr, 2):>8} {fmt(adx_val, 1):>6} "
+                    f"{scaled:<7} {reason}")
             lines.append(line)
+        lines.append("")
+
+        # Column legend
+        lines.append("  Columns: Entry Prem = entry premium | Stop Loss = initial stop | Target = target price |")
+        lines.append("  Scale Trig = scale-in trigger (+20%) | Exit Prem = fill price at exit | Max Fav/Adv =")
+        lines.append("  maximum favorable / adverse premium during trade | Body = breakout body ratio |")
+        lines.append("  Prem/ATR = premium divided by ATR(14) | ADX = ADX(14) at signal | Scaled = did +20% scale-in fill")
         lines.append("")
 
     # Signals skipped today
@@ -465,8 +505,9 @@ def build_report(target_day: date, capital: float, all_dates: bool = False) -> s
         else:
             lines.append("  -> Daily loss limit breached or criteria FAIL. STOP trading for the day; review before next session.")
     lines.append("")
-    lines.append("NOTE: The systemd unit file on disk still shows body-min 0.6 (old).")
-    lines.append("      Re-run deploy/setup_experiments.sh on to deploy the new expD parameters.")
+    lines.append("  Review the trade-level detail above: check that stop losses were hit at the")
+    lines.append("  intended levels, MC re-entry exits fired before stops on failed breakouts,")
+    lines.append("  and stagnation stops closed non-moving trades before theta decay.")
     lines.append("")
     lines.append("=" * 88)
     lines.append("END OF REPORT")
