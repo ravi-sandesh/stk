@@ -192,7 +192,9 @@ def compute_index_impact(index: str, changes: pd.DataFrame,
     n_valid = int(len(merged))
     total_w = float(weights["weight"].sum())
     covered_w = float(merged["weight"].sum())
-    asof = max(str(x) for x in merged["asof"].dropna())
+    asof_vals = ([str(x) for x in merged["asof"].dropna()]
+                 if "asof" in merged.columns else [])
+    asof = max(asof_vals) if asof_vals else ""
     pos = merged[merged["impact_pp"] > 0].sort_values("impact_pp", ascending=False)
     neg = merged[merged["impact_pp"] < 0].sort_values("impact_pp", ascending=True)
 
