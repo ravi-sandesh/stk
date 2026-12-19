@@ -27,6 +27,9 @@ Usage
     python backtest_breadth_2y.py --index NIFTY   # single index
     python backtest_breadth_2y.py --refresh       # re-download data
     python backtest_breadth_2y.py --leverage 40 --stop 0.08 --target 0.30
+
+The full run is appended to backtest_breadth_2y.log (override with
+--log-file; pass --log-file "" to disable).
 """
 
 from __future__ import annotations
@@ -503,6 +506,22 @@ def _last_row_before(tape: pd.DataFrame, ts: pd.Timestamp):
     return sub.iloc[-1] if not sub.empty else None
 
 
+class _Tee:
+    """Mirror writes to several streams (stdout + log file)."""
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for s in self.streams:
+            s.write(data)
+        return len(data)
+
+    def flush(self):
+        for s in self.streams:
+            s.flush()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--index", choices=["NIFTY","BANKNIFTY","both"], default="both")
@@ -513,18 +532,38 @@ def main():
     ap.add_argument("--stop", type=float, default=SL_PCT)
     ap.add_argument("--target", type=float, default=TARGET_PCT)
     ap.add_argument("--scale", type=float, default=SCALE_PCT)
+    ap.add_argument("--log-file", default=str(BASE_DIR / "backtest_breadth_2y.log"),
+                    help="append the full run to this log file (empty string disables)")
     args = ap.parse_args()
 
-    start = date.fromisoformat(args.start)
-    end = date.fromisoformat(args.end)
-    indices = ["NIFTY", "BANKNIFTY"] if args.index == "both" else [args.index]
-    for index in indices:
-        try:
-            run(index, start, end, args.leverage, args.stop, args.target,
-                args.scale, SCALE_RATIO, args.refresh)
-        except Exception as e:
-            print(f"{index}: ERROR {type(e).__name__}: {e}")
-            import traceback; traceback.print_exc()
+    orig_out, orig_err = sys.stdout, sys.stderr
+    logf = None
+    if args.log_file:
+        log_path = Path(args.log_file)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        logf = open(log_path, "a", encoding="utf-8")
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        logf.write(f"\n{'=' * 100}\n[{stamp}] backtest_breadth_2y.py  args="
+                   f"{vars(args)}\n{'=' * 100}\n")
+        logf.flush()
+        sys.stdout = _Tee(orig_out, logf)
+        sys.stderr = _Tee(orig_err, logf)
+
+    try:
+        start = date.fromisoformat(args.start)
+        end = date.fromisoformat(args.end)
+        indices = ["NIFTY", "BANKNIFTY"] if args.index == "both" else [args.index]
+        for index in indices:
+            try:
+                run(index, start, end, args.leverage, args.stop, args.target,
+                    args.scale, SCALE_RATIO, args.refresh)
+            except Exception as e:
+                print(f"{index}: ERROR {type(e).__name__}: {e}")
+                import traceback; traceback.print_exc()
+    finally:
+        sys.stdout, sys.stderr = orig_out, orig_err
+        if logf is not None:
+            logf.close()
 
 
 if __name__ == "__main__":
