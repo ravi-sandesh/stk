@@ -295,6 +295,13 @@ def now_ist() -> datetime:
     return datetime.now(IST).replace(tzinfo=None)
 
 
+def interval_bucket(ts: datetime, interval_seconds: int) -> int:
+    """Wall-clock bucket index from midnight, for aligning refreshes to marks."""
+    interval = max(1, int(interval_seconds))
+    midnight = ts.replace(hour=0, minute=0, second=0, microsecond=0)
+    return int((ts - midnight).total_seconds() // interval)
+
+
 def zerodha_friction_components(qty_lots: int, lot_size: int,
                                 entry_premium: float, exit_premium: float,
                                 orders: int = 2) -> dict:
@@ -1573,9 +1580,14 @@ class LivePaperTrader:
         if not self.cfg.constituent_impact:
             return
         now = now_ist()
-        if (self._last_constituent_impact_fetch is not None
-                and (now - self._last_constituent_impact_fetch).total_seconds()
-                < self.cfg.constituent_impact_interval_seconds):
+        interval = int(self.cfg.constituent_impact_interval_seconds)
+        # Align to wall-clock marks (e.g. 09:15, 09:20 for a 300s interval)
+        # instead of drifting relative to startup/last fetch. The startup
+        # snapshot is still taken immediately; later refreshes land on marks.
+        if (interval > 0 and self._last_constituent_impact_fetch is not None
+                and interval_bucket(now, interval)
+                == interval_bucket(self._last_constituent_impact_fetch,
+                                   interval)):
             return
         self._last_constituent_impact_fetch = now
         indices = [i for i in self.indices if i in ("NIFTY", "BANKNIFTY")]
