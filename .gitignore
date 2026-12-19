@@ -11,3 +11,4 @@ charts/
 charts_5pct_stop/
 deploy/*.bak*
 live_kite_api_paper_trading.py.bak*
+.cache/
