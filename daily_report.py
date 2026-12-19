@@ -106,6 +106,116 @@ def load_daily(tag: str) -> pd.DataFrame:
     return df
 
 
+def compute_orb_metrics(tag: str, target_day: date) -> dict:
+    """Compute Opening Range Breakout (ORB) metrics from OHLC + trade data.
+
+    Opening range = first 15-min candle (09:15-09:30) high/low for each index.
+    Metrics: range width (pts, %), breakout success rate, false breakout rate.
+    """
+    result = {}
+    for index in ["NIFTY", "BANKNIFTY"]:
+        ohlc_path = BASE_DIR / f"live_paper_trade_log_{tag}_ohlc.csv"
+        if not ohlc_path.exists():
+            continue
+        ohlc = pd.read_csv(ohlc_path)
+        if ohlc.empty:
+            continue
+        ohlc["bar_start"] = pd.to_datetime(ohlc["bar_start"], errors="coerce")
+        ohlc["_day"] = ohlc["bar_start"].dt.date
+
+        day_ohlc = ohlc[(ohlc["_day"] == target_day) & (ohlc["index"] == index)]
+        if day_ohlc.empty:
+            continue
+
+        # Opening range: first candle of the day (09:15 bucket)
+        opening = day_ohlc.sort_values("bar_start").iloc[0]
+        orb_high = float(opening["high"])
+        orb_low = float(opening["low"])
+        orb_width = orb_high - orb_low
+        orb_width_pct = (orb_width / orb_low * 100.0) if orb_low > 0 else 0.0
+
+        # Full-day range for context
+        day_high = float(day_ohlc["high"].max())
+        day_low = float(day_ohlc["low"].min())
+        day_range = day_high - day_low
+
+        result[index] = {
+            "orb_high": orb_high,
+            "orb_low": orb_low,
+            "orb_width": orb_width,
+            "orb_width_pct": orb_width_pct,
+            "day_high": day_high,
+            "day_low": day_low,
+            "day_range": day_range,
+        }
+
+    # Breakout / false breakout rates from trades
+    trades_path = BASE_DIR / f"live_paper_trade_log_{tag}.csv"
+    if trades_path.exists():
+        trades = pd.read_csv(trades_path)
+        if not trades.empty and "exit_time" in trades.columns:
+            trades["exit_time"] = pd.to_datetime(trades["exit_time"], errors="coerce")
+            trades["_day"] = trades["exit_time"].dt.date
+            day_trades = trades[trades["_day"] == target_day]
+            if not day_trades.empty:
+                total = len(day_trades)
+                target_hits = int(day_trades["exit_reason"].astype(str).str.contains("target", case=False, na=False).sum())
+                stop_hits = int(day_trades["exit_reason"].astype(str).str.contains("stop", case=False, na=False).sum())
+                result["breakout_success_rate"] = target_hits / total if total > 0 else 0.0
+                result["false_breakout_rate"] = stop_hits / total if total > 0 else 0.0
+                result["total_trades"] = total
+                result["target_hits"] = target_hits
+                result["stop_hits"] = stop_hits
+
+    return result
+
+
+def get_global_index_snapshot(tag: str, target_day: date) -> dict:
+    """Extract global index prices and % changes from the daily CSV for a given date."""
+    daily_path = BASE_DIR / f"live_paper_trade_log_{tag}_daily.csv"
+    if not daily_path.exists():
+        return {}
+    daily = pd.read_csv(daily_path)
+    if daily.empty:
+        return {}
+    daily["day"] = pd.to_datetime(daily["day"], errors="coerce").dt.date
+    day_row = daily[daily["day"] == target_day]
+    if day_row.empty:
+        return {}
+
+    row = day_row.iloc[0]
+    snap = {}
+    # Map of friendly name -> (price col, change pct col, trend col)
+    index_map = {
+        "Nifty 50 (IN)": ("gi_nifty_50_price", "gi_nifty_50_chg_pct", "gi_nifty_50_trend"),
+        "Bank Nifty (IN)": ("gi_bank_nifty_price", "gi_bank_nifty_chg_pct", "gi_bank_nifty_trend"),
+        "S&P 500 (US)": ("gi_sp_500_price", "gi_sp_500_chg_pct", "gi_sp_500_trend"),
+        "Nasdaq (US)": ("gi_nasdaq_price", "gi_nasdaq_chg_pct", "gi_nasdaq_trend"),
+        "Dow Jones (US)": ("gi_dow_jones_price", "gi_dow_jones_chg_pct", "gi_dow_jones_trend"),
+        "Nikkei 225 (ASIA)": ("gi_nikkei_225_price", "gi_nikkei_225_chg_pct", "gi_nikkei_225_trend"),
+        "Hang Seng (ASIA)": ("gi_hang_seng_price", "gi_hang_seng_chg_pct", "gi_hang_seng_trend"),
+        "FTSE 100 (EUR)": ("gi_ftse_100_price", "gi_ftse_100_chg_pct", "gi_ftse_100_trend"),
+        "DAX (EUR)": ("gi_dax_price", "gi_dax_chg_pct", "gi_dax_trend"),
+        "Crude Oil": ("gi_crude_oil_price", "gi_crude_oil_chg_pct", "gi_crude_oil_trend"),
+        "USD/INR": ("gi_usd_inr_price", "gi_usd_inr_chg_pct", "gi_usd_inr_trend"),
+    }
+    for name, (pcol, ccol, tcol) in index_map.items():
+        if pcol in row.index and pd.notna(row[pcol]):
+            snap[name] = {
+                "price": float(row[pcol]),
+                "chg_pct": float(row[ccol]) if ccol in row.index and pd.notna(row[ccol]) else 0.0,
+                "trend": str(row[tcol]) if tcol in row.index and pd.notna(row[tcol]) else "n/a",
+            }
+    # Weighted move and Nifty probability
+    if "gi_weighted_move_pct" in row.index and pd.notna(row["gi_weighted_move_pct"]):
+        snap["_weighted_move"] = float(row["gi_weighted_move_pct"])
+    if "gi_nifty_up_prob_pct" in row.index and pd.notna(row["gi_nifty_up_prob_pct"]):
+        snap["_nifty_up_prob"] = float(row["gi_nifty_up_prob_pct"])
+    if "gi_nifty_bias" in row.index and pd.notna(row["gi_nifty_bias"]):
+        snap["_nifty_bias"] = str(row["gi_nifty_bias"])
+    return snap
+
+
 def safe_div(a, b, default=0.0):
     try:
         if b is None or b == 0 or np.isnan(b):
@@ -474,6 +584,114 @@ def build_report(target_day: date, capital: float, all_dates: bool = False) -> s
         lines.append("  maximum favorable / adverse premium during trade | Body = breakout body ratio |")
         lines.append("  Prem/ATR = premium divided by ATR(14) | ADX = ADX(14) at signal | Scaled = did +20% scale-in fill")
         lines.append("")
+
+    # --- ORB Metrics (Opening Range Breakout) ---
+    if not all_dates:
+        orb = {}
+        for tag in EXPERIMENTS:
+            o = compute_orb_metrics(tag, target_day)
+            if o:
+                orb[tag] = o
+        if orb:
+            lines.append("ORB METRICS — OPENING RANGE BREAKOUT (09:15-09:30 first candle)")
+            lines.append("-" * 100)
+            orb_header = ["Index", "ORB High", "ORB Low", "Width (pts)", "Width (%)", "Day Range (pts)"]
+            orb_widths = [12, 12, 12, 12, 12, 16]
+            lines.append("".join(h.ljust(w) for h, w in zip(orb_header, orb_widths)))
+            lines.append("-" * 100)
+            for index in ["NIFTY", "BANKNIFTY"]:
+                row_cells = [index]
+                for tag in ["expB", "expC", "expD"]:
+                    if tag in orb and index in orb[tag]:
+                        d = orb[tag][index]
+                        row_cells.append(
+                            f"{d['orb_high']:>11,.1f} {d['orb_low']:>11,.1f} "
+                            f"{d['orb_width']:>11,.1f} {d['orb_width_pct']:>10.2f}% "
+                            f"{d['day_range']:>14,.1f}"
+                        )
+                    else:
+                        row_cells.append(" " * 62)
+                line = row_cells[0].ljust(orb_widths[0])
+                for i, cell in enumerate(row_cells[1:], start=1):
+                    line += cell.ljust(orb_widths[i])
+                lines.append(line)
+            lines.append("")
+
+            # Breakout success / false breakout rates
+            lines.append("BREAKOUT QUALITY (from trades taken today)")
+            lines.append("-" * 100)
+            bh_header = ["Exp", "Total Trades", "Target Hits", "Stop Hits", "Success Rate", "False Breakout Rate"]
+            bh_widths = [8, 14, 13, 11, 16, 22]
+            lines.append("".join(h.ljust(w) for h, w in zip(bh_header, bh_widths)))
+            lines.append("-" * 100)
+            for tag in ["expB", "expC", "expD"]:
+                if tag in orb:
+                    d = orb[tag]
+                    lines.append(
+                        f"{tag:<8} {d.get('total_trades',0):>13} {d.get('target_hits',0):>12} "
+                        f"{d.get('stop_hits',0):>10} {d.get('breakout_success_rate',0)*100:>14.1f}% "
+                        f"{d.get('false_breakout_rate',0)*100:>20.1f}%"
+                    )
+                else:
+                    lines.append(f"{tag:<8} {'n/a':>13} {'n/a':>12} {'n/a':>10} {'n/a':>16} {'n/a':>22}")
+            lines.append("")
+
+    # --- Global Index Correlation ---
+    if not all_dates:
+        gi_snap = {}
+        for tag in EXPERIMENTS:
+            s = get_global_index_snapshot(tag, target_day)
+            if s:
+                gi_snap[tag] = s
+        if gi_snap:
+            lines.append("GLOBAL INDEX CORRELATION — ASIAN / EUR / US MARKETS")
+            lines.append("-" * 100)
+            gi_header = ["Index", "Region", "Price", "Chg %", "Trend"]
+            gi_widths = [22, 10, 14, 10, 10]
+            lines.append("".join(h.ljust(w) for h, w in zip(gi_header, gi_widths)))
+            lines.append("-" * 100)
+
+            # Use expD snapshot as primary (has all indices), fall back to any
+            primary_tag = "expD" if "expD" in gi_snap else list(gi_snap.keys())[0]
+            snap = gi_snap[primary_tag]
+
+            region_map = {
+                "Nifty 50 (IN)": "IN",
+                "Bank Nifty (IN)": "IN",
+                "S&P 500 (US)": "US",
+                "Nasdaq (US)": "US",
+                "Dow Jones (US)": "US",
+                "Nikkei 225 (ASIA)": "ASIA",
+                "Hang Seng (ASIA)": "ASIA",
+                "FTSE 100 (EUR)": "EUR",
+                "DAX (EUR)": "EUR",
+                "Crude Oil": "COMM",
+                "USD/INR": "FX",
+            }
+            for name in ["Nifty 50 (IN)", "Bank Nifty (IN)", "Nikkei 225 (ASIA)",
+                         "Hang Seng (ASIA)", "FTSE 100 (EUR)", "DAX (EUR)",
+                         "S&P 500 (US)", "Nasdaq (US)", "Dow Jones (US)",
+                         "Crude Oil", "USD/INR"]:
+                if name in snap:
+                    d = snap[name]
+                    lines.append(
+                        f"{name:<22} {region_map.get(name,'?'):<10} "
+                        f"{d['price']:>13,.2f} {d['chg_pct']:>+9.2f}% {d['trend']:<10}"
+                    )
+            lines.append("")
+
+            # Weighted move and Nifty probability
+            if "_weighted_move" in snap:
+                lines.append(f"  Weighted global move: {snap['_weighted_move']:+.2f}% | "
+                             f"Nifty up-probability: {snap.get('_nifty_up_prob','n/a')}% | "
+                             f"Bias: {snap.get('_nifty_bias','n/a')}")
+            lines.append("")
+
+            # Correlation note
+            lines.append("  Note: Compare index % changes with trade outcomes. If US/Asian indices")
+            lines.append("  are strongly positive/negative and your breakouts fail, consider regime")
+            lines.append("  filtering (reduce size or skip trades when global bias conflicts with setup).")
+            lines.append("")
 
     # Signals skipped today
     if not all_dates and not combined_sig.empty:
