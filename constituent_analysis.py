@@ -18,14 +18,12 @@ What it does
       - breadth_aligned     breadth in the direction of the trade (CE / PE)
       - avg_chg / med_chg   equal-weight constituent move
       - disp                cross-sectional dispersion (std dev)
-      - pct_above_orb_high  % trading above the 09:15-09:30 opening range high
-      - pct_below_orb_low   % trading below the opening range low
       - heavy_chg           average move of the index heavyweights
       - mom15               change in avg_chg over the last 15 minutes
 4. Joins each unique trade signal to the tape at entry and after entry
    (+5/+10/+15/+30 min and at exit).
 5. Reports:
-      - winners vs losers: entry breadth, ORB participation, momentum
+      - winners vs losers: entry breadth, heavyweight move, momentum
       - breadth buckets -> win rate / expectancy
       - post-entry breadth deterioration before stop-outs
       - filter simulation: skip trades whose entry breadth is too weak
@@ -232,8 +230,6 @@ def build_breadth(intra: pd.DataFrame, daily: pd.DataFrame, symbols: list[str],
     intra["day"] = intra["ts"].dt.date
 
     close = intra.pivot_table(index="ts", columns="symbol", values="close", aggfunc="last")
-    high = intra.pivot_table(index="ts", columns="symbol", values="high", aggfunc="last")
-    low = intra.pivot_table(index="ts", columns="symbol", values="low", aggfunc="last")
     close = close.sort_index()
 
     # previous close per symbol/day from the daily series
@@ -254,18 +250,11 @@ def build_breadth(intra: pd.DataFrame, daily: pd.DataFrame, symbols: list[str],
         pc = prev_close.loc[day]
         chg = day_rows.div(pc, axis=1) - 1.0
 
-        # opening range from the 09:15 bar
-        first_ts = day_rows.index.min()
-        orb_high = high.loc[first_ts] if first_ts in high.index else pd.Series(dtype=float)
-        orb_low = low.loc[first_ts] if first_ts in low.index else pd.Series(dtype=float)
-
         valid = chg.notna().sum(axis=1).replace(0, np.nan)
         breadth_up = (chg > 0).sum(axis=1) / valid
         avg_chg = chg.mean(axis=1)
         med_chg = chg.median(axis=1)
         disp = chg.std(axis=1)
-        above = (day_rows.gt(orb_high, axis=1)).sum(axis=1) / valid
-        below = (day_rows.lt(orb_low, axis=1)).sum(axis=1) / valid
 
         hcols = [c for c in heavy if c in chg.columns]
         heavy_chg = chg[hcols].mean(axis=1) if hcols else pd.Series(np.nan, index=chg.index)
@@ -275,8 +264,6 @@ def build_breadth(intra: pd.DataFrame, daily: pd.DataFrame, symbols: list[str],
             "avg_chg": avg_chg,
             "med_chg": med_chg,
             "disp": disp,
-            "pct_above_orb_high": above,
-            "pct_below_orb_low": below,
             "heavy_chg": heavy_chg,
             "n_valid": valid,
             "day": day,
@@ -358,7 +345,6 @@ def attach_features(sig: pd.DataFrame, tapes: dict[str, pd.DataFrame]) -> pd.Dat
             "avg_chg": e["avg_chg"],
             "avg_chg_aligned": e["avg_chg"] * d,
             "disp": e["disp"],
-            "orb_participation": e["pct_above_orb_high"] if d > 0 else e["pct_below_orb_low"],
             "heavy_aligned": e["heavy_chg"] * d,
             "mom15_aligned": e["mom15"] * d,
             "n_valid": e["n_valid"],
@@ -618,7 +604,7 @@ def main() -> None:
     p("\nENTRY CONTEXT PER SIGNAL  (breadth = % of constituents moving in trade direction)")
     p("-" * 100)
     hdr = (f"{'Date':<11}{'Time':<7}{'Index':<10}{'Dir':<4}"
-           f"{'Breadth':>9}{'ORB part':>10}{'Heavy':>9}{'Mom15':>9}{'Disp':>8}"
+           f"{'Breadth':>9}{'Heavy':>9}{'Mom15':>9}{'Disp':>8}"
            f"{'Arm':>6}{'NetR':>8}  Outcome")
     p(hdr)
     p("-" * 100)
@@ -626,7 +612,7 @@ def main() -> None:
         t = pd.Timestamp(r["entry_time"])
         reason = str(r.get("exit_reason", ""))[:24]
         p(f"{t:%d-%b-%Y} {t:%H:%M} {str(r['index']):<10}{str(r['option_type']):<4}"
-          f"{fmt_pct(r['breadth_aligned']):>9}{fmt_pct(r['orb_participation']):>10}"
+          f"{fmt_pct(r['breadth_aligned']):>9}"
           f"{fmt_pct(r['heavy_aligned']):>9}{fmt_pct(r['mom15_aligned']):>9}"
           f"{r['disp']*100:>7.2f}%{str(r['tag']):>6}{fmt_r(r['net_r']):>8}  {reason}")
 
@@ -654,7 +640,7 @@ def main() -> None:
     p("\nWINNERS vs LOSERS — what the constituents were doing at entry")
     p("-" * 100)
     feat["win"] = feat["net_r"] > 0
-    cols = ["breadth_aligned", "orb_participation", "heavy_aligned", "mom15_aligned", "disp"]
+    cols = ["breadth_aligned", "heavy_aligned", "mom15_aligned", "disp"]
     p(f"{'Metric':<22}{'Winners':>12}{'Losers':>12}{'All':>12}")
     for c in cols:
         w = feat.loc[feat["win"], c].mean()
@@ -681,7 +667,6 @@ def main() -> None:
     p("-" * 100)
     for c, label in [
         ("breadth_aligned", "entry aligned breadth"),
-        ("orb_participation", "opening-range participation"),
         ("heavy_aligned", "heavyweight move"),
         ("mom15_aligned", "15-min constituent momentum"),
         ("disp", "cross-sectional dispersion"),
@@ -809,8 +794,8 @@ def main() -> None:
     p("    strongest readings (>75-80% of constituents already moving your way)")
     p("    did worst: the move was late and mean-reverted. The middle band")
     p("    (roughly 50-70%) did best. Check the bucket table for the current split.")
-    p("  * Opening-range participation and heavyweight moves were almost identical")
-    p("    for winners and losers, so they did not separate outcomes here.")
+    p("  * Heavyweight moves were almost identical for winners and losers, so the")
+    p("    signal comes from breadth across constituents, not the index giants.")
     p("  * Losers gave back more breadth after entry than winners (see the")
     p("    give-back line). A breadth-deterioration exit cut several -1R stops to")
     p("    roughly -0.3R to -0.6R in the simulation; the effect grows as the")
