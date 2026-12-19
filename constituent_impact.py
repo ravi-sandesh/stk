@@ -2,8 +2,9 @@
 """Live, log-only constituent breadth / impact snapshot for NIFTY/BANKNIFTY.
 
 Uses the free-float weights cached by constituent_analysis.py
-(.cache/constituents/ff_weights_*.csv) and fetches the latest 5-minute Yahoo
-prices for every constituent. For each index it reports:
+(.cache/constituents/ff_weights_*.csv) and fetches the latest quote for every
+constituent from the bot's existing Kite Connect session in a single
+market-quote request (59 NSE instruments). For each index it reports:
 
   * breadth up       - % of priced constituents trading above previous close
   * FF-wtd impact    - sum(weight * change_pct), the free-float-weighted
@@ -22,9 +23,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
-import time
-from datetime import datetime
+import math
+import os
 from pathlib import Path
 from typing import Iterable, Optional
 from zoneinfo import ZoneInfo
@@ -33,6 +35,8 @@ import pandas as pd
 
 BASE_DIR = Path(__file__).resolve().parent
 WEIGHTS_DIR = BASE_DIR / ".cache" / "constituents"
+ENV_FILE = BASE_DIR / ".env"
+TOKEN_FILE = BASE_DIR / "access_token.txt"
 IST = ZoneInfo("Asia/Kolkata")
 
 INDEX_WEIGHT_FILES = {
@@ -40,10 +44,8 @@ INDEX_WEIGHT_FILES = {
     "BANKNIFTY": "ff_weights_banknifty.csv",
 }
 
-DEFAULT_PERIOD = "5d"      # enough history for previous trading day over weekends
-DEFAULT_INTERVAL = "5m"    # Yahoo intraday granularity used by constituent_analysis
-DEFAULT_CHUNK = 15         # tickers per yfinance batch (mirrors constituent_analysis)
 DEFAULT_TOP = 3
+QUOTE_TIMEOUT_SECONDS = 10.0
 
 
 def load_weights(index: str, weights_dir: Path = WEIGHTS_DIR) -> pd.DataFrame:
@@ -66,111 +68,78 @@ def load_weights(index: str, weights_dir: Path = WEIGHTS_DIR) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
-def _close_series(raw: pd.DataFrame, ticker: str) -> Optional[pd.Series]:
-    """Extract one ticker's Close series from a yfinance download frame."""
-    if raw is None or raw.empty:
+def _positive_float(value) -> Optional[float]:
+    """Return value as a finite positive float, or None."""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
         return None
-    if isinstance(raw.columns, pd.MultiIndex):
-        lvl0 = raw.columns.get_level_values(0)
-        lvl1 = raw.columns.get_level_values(1)
-        if ticker in lvl0:
-            sub = raw[ticker]
-        elif ticker in lvl1:
-            sub = raw.xs(ticker, axis=1, level=1)
-        else:
-            return None
-    else:
-        sub = raw
-    if isinstance(sub, pd.DataFrame):
-        if "Close" not in sub.columns:
-            return None
-        close = sub["Close"]
-    else:
+    if not math.isfinite(num) or num <= 0:
         return None
-    close = pd.to_numeric(close, errors="coerce").dropna()
-    return close if not close.empty else None
+    return num
 
 
-def _last_two_sessions(close: pd.Series) -> Optional[tuple[float, float, str]]:
-    """Return (last close, previous session close, last bar timestamp)."""
-    s = close.copy()
-    s.index = pd.to_datetime(s.index, errors="coerce")
-    s = s[s.index.notna()].sort_index()
-    if s.empty:
-        return None
-    if s.index.tz is not None:
-        s.index = s.index.tz_convert(IST).tz_localize(None)
-    s = s[~s.index.duplicated(keep="last")]
-    days = s.index.normalize()
-    unique_days = days.unique()
-    if len(unique_days) < 2:
-        return None
-    last_day, prev_day = unique_days[-1], unique_days[-2]
-    last_s = s[days == last_day]
-    prev_s = s[days == prev_day]
-    if last_s.empty or prev_s.empty:
-        return None
-    price = float(last_s.iloc[-1])
-    prev_close = float(prev_s.iloc[-1])
-    if not (price > 0 and prev_close > 0):
-        return None
-    return price, prev_close, last_s.index[-1].strftime("%Y-%m-%d %H:%M")
+def _format_asof(value) -> str:
+    """Format a Kite timestamp (datetime or string) as YYYY-MM-DD HH:MM IST."""
+    if value is None:
+        return ""
+    try:
+        ts = pd.Timestamp(value)
+    except Exception:
+        return ""
+    if pd.isna(ts):
+        return ""
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert(IST).tz_localize(None)
+    return ts.strftime("%Y-%m-%d %H:%M")
 
 
-def fetch_latest_changes(symbols: Iterable[str],
-                         period: str = DEFAULT_PERIOD,
-                         interval: str = DEFAULT_INTERVAL,
-                         chunk_size: int = DEFAULT_CHUNK,
-                         retries: int = 2) -> pd.DataFrame:
-    """Fetch latest and previous-session closes for the given symbols."""
-    import yfinance as yf
+def fetch_latest_changes(kite, symbols: Iterable[str]) -> pd.DataFrame:
+    """Fetch latest price / previous close for NSE symbols via Kite quote.
 
+    `kite` is an authenticated KiteConnect client (or a compatible object with
+    a `quote(keys)` method). One quote request covers every symbol; symbols
+    missing from the response or without a usable price/previous close are
+    skipped. Rows whose last trade is older than the latest session in the
+    batch are dropped so stale/suspended names do not distort breadth.
+    """
+    columns = ["symbol", "price", "prev_close", "chg_pct", "asof"]
     unique = sorted({str(s).strip() for s in symbols if str(s).strip()})
-    if not unique:
-        return pd.DataFrame(columns=["symbol", "price", "prev_close",
-                                     "chg_pct", "asof"])
-    tickers = [s + ".NS" for s in unique]
+    if not unique or kite is None:
+        return pd.DataFrame(columns=columns)
+    keys = [f"NSE:{sym}" for sym in unique]
+    quotes = kite.quote(keys)
+    if not isinstance(quotes, dict) or not quotes:
+        return pd.DataFrame(columns=columns)
     rows: list[dict] = []
-    for i in range(0, len(tickers), chunk_size):
-        part = tickers[i:i + chunk_size]
-        raw = None
-        for attempt in range(retries):
-            try:
-                raw = yf.download(
-                    part, period=period, interval=interval,
-                    group_by="ticker", progress=False, auto_adjust=False,
-                    threads=True,
-                )
-                break
-            except Exception as exc:  # pragma: no cover - network dependent
-                logging.debug("Constituent fetch failed for %s.. (attempt %d): %s",
-                              part[0], attempt + 1, exc)
-                if attempt + 1 < retries:
-                    time.sleep(1 + attempt)
-        if raw is None or raw.empty:
+    for sym, key in zip(unique, keys):
+        item = quotes.get(key)
+        if isinstance(item, (list, tuple)):
+            item = item[0] if item else None
+        if not isinstance(item, dict):
             continue
-        for ticker in part:
-            close = _close_series(raw, ticker)
-            if close is None:
-                continue
-            latest = _last_two_sessions(close)
-            if latest is None:
-                continue
-            price, prev_close, asof = latest
-            rows.append({
-                "symbol": ticker[:-3] if ticker.endswith(".NS") else ticker,
-                "price": price,
-                "prev_close": prev_close,
-                "chg_pct": (price - prev_close) / prev_close * 100.0,
-                "asof": asof,
-            })
-    df = pd.DataFrame(rows, columns=["symbol", "price", "prev_close",
-                                     "chg_pct", "asof"])
+        price = _positive_float(item.get("last_price"))
+        ohlc = item.get("ohlc")
+        prev_close = (_positive_float(ohlc.get("close"))
+                      if isinstance(ohlc, dict) else None)
+        if price is None or prev_close is None:
+            continue
+        asof = (_format_asof(item.get("last_trade_time"))
+                or _format_asof(item.get("timestamp")))
+        rows.append({
+            "symbol": sym,
+            "price": price,
+            "prev_close": prev_close,
+            "chg_pct": (price - prev_close) / prev_close * 100.0,
+            "asof": asof,
+        })
+    df = pd.DataFrame(rows, columns=columns)
     if not df.empty:
-        # Drop symbols whose latest 5m bar is from an older session (halted
-        # or missing today's data) so stale moves do not enter the snapshot.
-        latest_day = df["asof"].str[:10].max()
-        df = df[df["asof"].str[:10] == latest_day].reset_index(drop=True)
+        days = df["asof"].str[:10]
+        known = days[days != ""]
+        if not known.empty:
+            latest_day = known.max()
+            df = df[(days == latest_day) | (days == "")].reset_index(drop=True)
     return df
 
 
@@ -241,13 +210,13 @@ def format_constituent_impact(snap: dict) -> str:
     )
 
 
-def fetch_constituent_impacts(indices: Iterable[str] = ("NIFTY", "BANKNIFTY"),
+def fetch_constituent_impacts(kite,
+                              indices: Iterable[str] = ("NIFTY", "BANKNIFTY"),
                               weights_dir: Path = WEIGHTS_DIR,
-                              top: int = DEFAULT_TOP,
-                              period: str = DEFAULT_PERIOD,
-                              interval: str = DEFAULT_INTERVAL,
-                              chunk_size: int = DEFAULT_CHUNK) -> list[dict]:
-    """Fetch once and build snapshots for the requested indices (fail-open)."""
+                              top: int = DEFAULT_TOP) -> list[dict]:
+    """Fetch once via Kite and build snapshots for the requested indices."""
+    if kite is None:
+        return []
     weights_by_index: dict[str, pd.DataFrame] = {}
     for index in indices:
         idx = str(index).upper()
@@ -259,8 +228,7 @@ def fetch_constituent_impacts(indices: Iterable[str] = ("NIFTY", "BANKNIFTY"),
         return []
     symbols = sorted({s for w in weights_by_index.values()
                       for s in w["symbol"].tolist()})
-    changes = fetch_latest_changes(symbols, period=period, interval=interval,
-                                   chunk_size=chunk_size)
+    changes = fetch_latest_changes(kite, symbols)
     if changes.empty:
         return []
     snaps: list[dict] = []
@@ -271,19 +239,80 @@ def fetch_constituent_impacts(indices: Iterable[str] = ("NIFTY", "BANKNIFTY"),
     return snaps
 
 
+def _read_env_file(path: Path = ENV_FILE) -> dict[str, str]:
+    """Minimal .env reader for the standalone CLI (no extra dependency)."""
+    values: dict[str, str] = {}
+    try:
+        lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return values
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.lower().startswith("export "):
+            line = line[7:].lstrip()
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key:
+            values[key] = value
+    return values
+
+
+def _make_kite_client():
+    """Build an authenticated KiteConnect client for standalone CLI runs."""
+    try:
+        from kiteconnect import KiteConnect
+    except ImportError as exc:
+        raise SystemExit("kiteconnect is not installed; run: "
+                         "pip install kiteconnect") from exc
+    env = _read_env_file()
+
+    def _cred(name: str) -> str:
+        return os.environ.get(name, "").strip() or env.get(name, "").strip()
+
+    api_key = _cred("KITE_API_KEY")
+    access_token = _cred("KITE_ACCESS_TOKEN")
+    if (not api_key or not access_token) and TOKEN_FILE.exists():
+        try:
+            raw = TOKEN_FILE.read_text(encoding="utf-8").strip()
+            if raw.startswith("{"):
+                data = json.loads(raw)
+                api_key = api_key or str(data.get("api_key") or "").strip()
+                access_token = (access_token
+                                or str(data.get("access_token") or "").strip())
+            elif raw:
+                access_token = access_token or raw
+        except (OSError, ValueError):
+            pass
+    if not api_key or not access_token:
+        raise SystemExit("Missing KITE_API_KEY / KITE_ACCESS_TOKEN; run "
+                         "python live_kite_api_paper_trading.py --login first.")
+    kite = KiteConnect(api_key=api_key)
+    kite.timeout = QUOTE_TIMEOUT_SECONDS
+    kite.set_access_token(access_token)
+    return kite
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--index", choices=["NIFTY", "BANKNIFTY", "both"],
                     default="both")
     ap.add_argument("--top", type=int, default=DEFAULT_TOP)
-    ap.add_argument("--period", default=DEFAULT_PERIOD)
-    ap.add_argument("--interval", default=DEFAULT_INTERVAL)
     ap.add_argument("--weights-dir", default=str(WEIGHTS_DIR))
     args = ap.parse_args()
     indices = ["NIFTY", "BANKNIFTY"] if args.index == "both" else [args.index]
-    snaps = fetch_constituent_impacts(
-        indices, weights_dir=Path(args.weights_dir), top=args.top,
-        period=args.period, interval=args.interval)
+    kite = _make_kite_client()
+    try:
+        snaps = fetch_constituent_impacts(
+            kite, indices, weights_dir=Path(args.weights_dir), top=args.top)
+    except Exception as exc:
+        raise SystemExit(f"Kite quote failed: {type(exc).__name__}: {exc}")
     if not snaps:
         raise SystemExit("No constituent impact snapshots available.")
     for snap in snaps:

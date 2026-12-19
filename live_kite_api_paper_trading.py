@@ -530,9 +530,10 @@ class StrategyConfig:
     global_index_log_interval_seconds: int = GLOBAL_INDEX_LOG_INTERVAL_SECONDS
 
     # Constituent breadth / impact snapshot for NIFTY 50 / BANKNIFTY
-    # (log-only, fail-open). Uses cached FF weights and Yahoo 5m bars; logs
-    # the top FF-weighted contributors/detractors each refresh. OFF by
-    # default; enable with --constituent-impact or KITE_CONSTITUENT_IMPACT=1.
+    # (log-only, fail-open). Uses cached FF weights and the bot's Kite quote
+    # session; logs the top FF-weighted contributors/detractors each refresh.
+    # OFF by default; enable with --constituent-impact or
+    # KITE_CONSTITUENT_IMPACT=1.
     constituent_impact: bool = False
     # Seconds between constituent-impact re-fetches (default 900 = 15 min).
     constituent_impact_interval_seconds: int = CONSTITUENT_IMPACT_LOG_INTERVAL_SECONDS
@@ -1560,14 +1561,15 @@ class LivePaperTrader:
     def _fetch_constituent_impact(self) -> None:
         """Log free-float-weighted constituent breadth/impact (log-only).
 
-        Fetch latest 5-minute Yahoo bars for NIFTY 50 / BANKNIFTY constituents
-        using the cached FF weights from constituent_analysis.py, then emit
-        one [CONSTITUENTS] line per index with breadth, FF-weighted move and
-        top positive/negative contributors. Fails OPEN: network/parse errors
-        are ignored and the trading loop continues unaffected. Runs on the
-        main (heartbeat) thread, never on the ticker thread.
+        Fetch the latest quotes for NIFTY 50 / BANKNIFTY constituents through
+        the existing Kite Connect session using the cached FF weights from
+        constituent_analysis.py, then emit one [CONSTITUENTS] line per index
+        with breadth, FF-weighted move and top positive/negative contributors.
+        Fails OPEN: network/parse errors are ignored and the trading loop
+        continues unaffected. Runs on the main (heartbeat) thread, never on the
+        ticker thread.
         """
-        if not self.cfg.constituent_impact or not YFINANCE_AVAILABLE:
+        if not self.cfg.constituent_impact:
             return
         now = now_ist()
         if (self._last_constituent_impact_fetch is not None
@@ -1579,7 +1581,7 @@ class LivePaperTrader:
         if not indices:
             return
         try:
-            snapshots = fetch_constituent_impacts(indices)
+            snapshots = fetch_constituent_impacts(self.kite, indices)
         except Exception as exc:
             logging.debug("Constituent impact fetch failed: %s: %s",
                           type(exc).__name__, exc)

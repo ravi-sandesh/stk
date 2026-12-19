@@ -12,8 +12,9 @@
 #          --shadow-tracking (log-only, no exit changes),
 #          --global-index-trend (logs S&P 500/Dow/Nikkei/... trends plus a
 #          Nifty movement probability) and --constituent-impact (logs NIFTY/
-#          BANKNIFTY constituent breadth and top FF-weighted contributors,
-#          log-only). Uses the third Kite WebSocket (limit 3).
+#          BANKNIFTY constituent breadth and top FF-weighted contributors from
+#          the live Kite quote session, log-only). Uses the third Kite
+#          WebSocket (limit 3).
 #
 # All arms share the post-scale ratchet (--trail-giveback 0.30): after the
 # +20% add, the stop trails 30% of the peak gain instead of holding a fixed
