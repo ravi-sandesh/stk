@@ -12,7 +12,7 @@ market-quote request (59 NSE instruments). For each index it reports:
   * top + / top -    - largest positive / negative contributors by
                        impact = weight * change_pct (percentage points)
 
-This is observational only: the live bot logs the lines on its 15-minute
+This is observational only: the live bot logs the lines on a 5-minute
 cadence and never gates entries/exits on them. All network/parse problems
 fail open (return no snapshot) so the trading loop is unaffected.
 

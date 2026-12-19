@@ -198,8 +198,9 @@ GLOBAL_INDEX_TICKERS = [
 # heartbeat runs every second, so this throttles the network calls.
 GLOBAL_INDEX_LOG_INTERVAL_SECONDS = 900   # 15 minutes
 # Constituent impact (NIFTY 50 / BANKNIFTY breadth + FF-weighted contributors),
-# log-only. Refreshed on the same 15-minute cadence as global indexes.
-CONSTITUENT_IMPACT_LOG_INTERVAL_SECONDS = 900
+# log-only. Refreshed every 5 minutes on its own cadence (independent of the
+# 15-minute global-index refresh).
+CONSTITUENT_IMPACT_LOG_INTERVAL_SECONDS = 300
 # Each whole percent of weighted global move shifts the Nifty probability by
 # this many points (clamped 0..100). Baseline 50% = neutral.
 GLOBAL_INDEX_PROB_SCALE = 5.0
@@ -535,7 +536,7 @@ class StrategyConfig:
     # OFF by default; enable with --constituent-impact or
     # KITE_CONSTITUENT_IMPACT=1.
     constituent_impact: bool = False
-    # Seconds between constituent-impact re-fetches (default 900 = 15 min).
+    # Seconds between constituent-impact re-fetches (default 300 = 5 min).
     constituent_impact_interval_seconds: int = CONSTITUENT_IMPACT_LOG_INTERVAL_SECONDS
 
     # Handbook rule 1: maximum daily loss 3-4% of capital, then stop for the day.
