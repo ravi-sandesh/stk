@@ -46,7 +46,12 @@ Caveats
   breadth/participation analysis but is not tick-exact.
 * The constituent list is the *current* one (survivorship bias is tiny over a
   few weeks but non-zero).
-* Breadth is equal-weighted; heavyweight moves are shown separately.
+* Breadth is computed two ways: equal-weighted across all constituents and
+  free-float market-cap weighted (float shares x price).  Heavyweight moves
+  are shown separately.
+* Free-float weights come from Yahoo/NSE shareholding float data x last close
+  (the official NSE weight API is blocked from this host); audit CSVs are
+  written to .cache/constituents/ff_weights_*.csv.
 * Exit simulation is an approximation: breadth is 5-minute resolution while
   the premium path is 30-second resolution.
 """
@@ -105,6 +110,75 @@ def fetch_constituents(index: str, refresh: bool = False) -> list[str]:
     df = pd.read_csv(path)
     col = "Symbol" if "Symbol" in df.columns else df.columns[2]
     return [str(s).strip() for s in df[col].dropna().tolist()]
+
+
+def fetch_float_shares(symbols: list[str], refresh: bool = False) -> dict[str, float]:
+    """Free-float share count per symbol, cached in .cache/constituents/.
+
+    Yahoo Finance (which mirrors NSE shareholding/free-float data) supplies
+    floatShares, falling back to sharesOutstanding.  The official NSE API is
+    blocked from this host, so these share counts are used to build free-float
+    market-cap weights: weight = float_shares * price / sum(float_shares * price).
+    """
+    path = _cache_path("float_shares.csv")
+    existing = pd.DataFrame(columns=["symbol", "float_shares", "shares_outstanding"])
+    if path.exists() and not refresh:
+        existing = pd.read_csv(path)
+        existing["symbol"] = existing["symbol"].astype(str)
+    have = set(existing["symbol"])
+    missing = [s for s in symbols if s not in have]
+    if missing:
+        from concurrent.futures import ThreadPoolExecutor
+        import yfinance as yf
+
+        def _get(sym: str):
+            for attempt in range(2):
+                try:
+                    info = yf.Ticker(sym + ".NS").info
+                    fs = info.get("floatShares") or info.get("sharesOutstanding")
+                    so = info.get("sharesOutstanding") or fs
+                    if fs:
+                        return sym, float(fs), float(so)
+                except Exception:
+                    time.sleep(1)
+            return sym, np.nan, np.nan
+
+        print(f"  fetching free-float shares for {len(missing)} constituents ...",
+              file=sys.stderr)
+        rows = []
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for sym, fs, so in ex.map(_get, missing):
+                rows.append({"symbol": sym, "float_shares": fs, "shares_outstanding": so})
+                if not np.isfinite(fs):
+                    print(f"  ! no float shares for {sym}", file=sys.stderr)
+        existing = pd.concat([existing, pd.DataFrame(rows)], ignore_index=True)
+        existing = existing.drop_duplicates("symbol", keep="last")
+        existing.to_csv(path, index=False)
+    out = existing.dropna(subset=["float_shares"])
+    return {str(r["symbol"]): float(r["float_shares"]) for _, r in out.iterrows()}
+
+
+def build_ff_weights(index: str, symbols: list[str], float_shares: dict[str, float],
+                     intra: pd.DataFrame) -> pd.Series:
+    """Free-float market-cap weight per constituent.
+
+    Uses the latest close in the loaded window for each symbol so the weights
+    are on the same price basis as the analysis.  Weights are normalised to 1
+    and saved to .cache/constituents/ff_weights_<index>.csv for audit.
+    """
+    last_close = (intra[intra["symbol"].isin(symbols)]
+                  .sort_values("ts").groupby("symbol")["close"].last())
+    rows = []
+    for s in symbols:
+        fs = float_shares.get(s, np.nan)
+        px = float(last_close.get(s, np.nan))
+        fmc = fs * px if np.isfinite(fs) and np.isfinite(px) else np.nan
+        rows.append({"symbol": s, "float_shares": fs, "price": px, "float_mcap": fmc})
+    df = pd.DataFrame(rows)
+    tot = df["float_mcap"].sum()
+    df["weight"] = df["float_mcap"] / tot if tot and np.isfinite(tot) and tot > 0 else np.nan
+    df.to_csv(_cache_path(f"ff_weights_{index.lower()}.csv"), index=False)
+    return df.set_index("symbol")["weight"]
 
 
 def _download(tickers: list[str], start: str, end: str, interval: str) -> pd.DataFrame:
@@ -224,8 +298,13 @@ def build_chg_panel(intra: pd.DataFrame, daily: pd.DataFrame,
 
 
 def build_breadth(intra: pd.DataFrame, daily: pd.DataFrame, symbols: list[str],
-                  heavy: list[str]) -> pd.DataFrame:
-    """Build a per-5-minute breadth tape for one index."""
+                  heavy: list[str], ff_weights: pd.Series | None = None) -> pd.DataFrame:
+    """Build a per-5-minute breadth tape for one index.
+
+    Equal-weight breadth counts every constituent once.  When ff_weights are
+    supplied, breadth_up_ff and avg_chg_ff are free-float market-cap weighted:
+    each constituent contributes in proportion to float_shares * price.
+    """
     intra = intra[intra["symbol"].isin(symbols)].copy()
     intra["day"] = intra["ts"].dt.date
 
@@ -259,9 +338,23 @@ def build_breadth(intra: pd.DataFrame, daily: pd.DataFrame, symbols: list[str],
         hcols = [c for c in heavy if c in chg.columns]
         heavy_chg = chg[hcols].mean(axis=1) if hcols else pd.Series(np.nan, index=chg.index)
 
+        # Free-float market-cap weighted breadth and average move.
+        if ff_weights is not None and ff_weights.notna().any():
+            w = ff_weights.reindex(chg.columns).fillna(0.0)
+            wv = chg.notna().mul(w, axis=1)        # weight only valid quotes
+            totw = wv.sum(axis=1).replace(0.0, np.nan)
+            up_w = (chg > 0).mul(w, axis=1)
+            breadth_ff = up_w.sum(axis=1) / totw
+            avg_chg_ff = (chg.fillna(0.0) * wv).sum(axis=1) / totw
+        else:
+            breadth_ff = pd.Series(np.nan, index=chg.index)
+            avg_chg_ff = pd.Series(np.nan, index=chg.index)
+
         out = pd.DataFrame({
             "breadth_up": breadth_up,
+            "breadth_up_ff": breadth_ff,
             "avg_chg": avg_chg,
+            "avg_chg_ff": avg_chg_ff,
             "med_chg": med_chg,
             "disp": disp,
             "heavy_chg": heavy_chg,
@@ -269,6 +362,7 @@ def build_breadth(intra: pd.DataFrame, daily: pd.DataFrame, symbols: list[str],
             "day": day,
         })
         out["mom15"] = out["avg_chg"] - out["avg_chg"].shift(3)
+        out["mom15_ff"] = out["avg_chg_ff"] - out["avg_chg_ff"].shift(3)
         chunks.append(out)
 
     tape = pd.concat(chunks).sort_index()
@@ -342,28 +436,38 @@ def attach_features(sig: pd.DataFrame, tapes: dict[str, pd.DataFrame]) -> pd.Dat
             "feat_ts": tape.index[tape.index < entry][-1],
             "breadth_up": e["breadth_up"],
             "breadth_aligned": e["breadth_up"] if d > 0 else 1.0 - e["breadth_up"],
+            "breadth_ff_aligned": e["breadth_up_ff"] if d > 0 else 1.0 - e["breadth_up_ff"],
             "avg_chg": e["avg_chg"],
             "avg_chg_aligned": e["avg_chg"] * d,
+            "avg_chg_ff_aligned": e["avg_chg_ff"] * d,
             "disp": e["disp"],
             "heavy_aligned": e["heavy_chg"] * d,
             "mom15_aligned": e["mom15"] * d,
+            "mom15_ff_aligned": e["mom15_ff"] * d,
             "n_valid": e["n_valid"],
         })
         for mins in (5, 10, 15, 30):
             p = _row_at_or_after(tape, entry + timedelta(minutes=mins))
             if p is not None and p.name <= exit_ts + timedelta(minutes=5):
                 row[f"breadth_aligned_+{mins}"] = p["breadth_up"] if d > 0 else 1.0 - p["breadth_up"]
+                row[f"breadth_ff_aligned_+{mins}"] = p["breadth_up_ff"] if d > 0 else 1.0 - p["breadth_up_ff"]
                 row[f"avg_chg_aligned_+{mins}"] = p["avg_chg"] * d
+                row[f"avg_chg_ff_aligned_+{mins}"] = p["avg_chg_ff"] * d
             else:
                 row[f"breadth_aligned_+{mins}"] = np.nan
+                row[f"breadth_ff_aligned_+{mins}"] = np.nan
                 row[f"avg_chg_aligned_+{mins}"] = np.nan
+                row[f"avg_chg_ff_aligned_+{mins}"] = np.nan
         window = tape[(tape.index >= entry) & (tape.index <= exit_ts)]
         if not window.empty:
             b = window["breadth_up"] if d > 0 else 1.0 - window["breadth_up"]
+            bff = window["breadth_up_ff"] if d > 0 else 1.0 - window["breadth_up_ff"]
             row["breadth_aligned_min"] = b.min()
             row["breadth_aligned_max"] = b.max()
             row["breadth_aligned_at_exit"] = b.iloc[-1]
             row["breadth_drop_post"] = row["breadth_aligned"] - row["breadth_aligned_min"]
+            row["breadth_ff_aligned_min"] = bff.min()
+            row["breadth_ff_drop_post"] = row["breadth_ff_aligned"] - row["breadth_ff_aligned_min"]
             row["avg_chg_aligned_min"] = (window["avg_chg"] * d).min()
         rows.append(row)
     return pd.DataFrame(rows)
@@ -431,22 +535,24 @@ def simulate_filter(feat: pd.DataFrame, trades: pd.DataFrame,
 
 
 def simulate_band_filter(feat: pd.DataFrame, trades: pd.DataFrame,
-                         bands: list[tuple[float, float]]) -> pd.DataFrame:
+                         bands: list[tuple[float, float]],
+                         breadth_col: str = "breadth_aligned") -> pd.DataFrame:
     """Keep only trades whose entry breadth sits inside a band.
 
     Tests the idea that both weak participation (< lo) and exhausted moves
-    (> hi) are bad, so the sweet spot is a middle band.
+    (> hi) are bad, so the sweet spot is a middle band.  `breadth_col`
+    selects equal-weight or free-float-weighted breadth.
     """
     out = []
     for tag in ARMS:
         arm = trades[trades["tag"] == tag].merge(
-            feat[["signal_id", "breadth_aligned"]], on="signal_id", how="inner"
-        )
+            feat[["signal_id", breadth_col]], on="signal_id", how="inner"
+        ).rename(columns={breadth_col: "_breadth"})
         if arm.empty:
             continue
         base_pnl = arm["net_pnl"].sum()
         for lo, hi in bands:
-            kept = arm[(arm["breadth_aligned"] >= lo) & (arm["breadth_aligned"] <= hi)]
+            kept = arm[(arm["_breadth"] >= lo) & (arm["_breadth"] <= hi)]
             out.append({
                 "arm": tag, "lo": lo, "hi": hi,
                 "kept": len(kept), "skipped": len(arm) - len(kept),
@@ -473,12 +579,15 @@ def _load_path(tag: str) -> pd.DataFrame:
 
 def simulate_breadth_exit(feat: pd.DataFrame, trades: pd.DataFrame,
                           tape_by_index: dict[str, pd.DataFrame],
-                          drop_pp: float, min_hold_min: int = 5) -> pd.DataFrame:
+                          drop_pp: float, min_hold_min: int = 5,
+                          breadth_col: str = "breadth_aligned",
+                          tape_col: str = "breadth_up") -> pd.DataFrame:
     """Exit when aligned breadth falls `drop_pp` below its entry value.
 
     Only triggers while the option is not in profit (premium <= entry), so it
     cannot cut a winner that is simply pausing.  Premium is taken from the
-    recorded 30-second path.
+    recorded 30-second path.  `breadth_col` / `tape_col` select equal-weight
+    or free-float-weighted breadth.
     """
     out = []
     for tag in ARMS:
@@ -500,12 +609,12 @@ def simulate_breadth_exit(feat: pd.DataFrame, trades: pd.DataFrame,
             if sub.empty:
                 continue
             actual_exit = pd.Timestamp(tr["exit_time"])
-            b0 = f["breadth_aligned"]
+            b0 = f[breadth_col]
             trig = None
             # A 5-minute bar's breadth is only known at its close (ts + 5m).
             for ts, row in tape[(tape.index >= entry + timedelta(minutes=min_hold_min)) &
                                 (tape.index + timedelta(minutes=5) < actual_exit)].iterrows():
-                bal = row["breadth_up"] if d > 0 else 1.0 - row["breadth_up"]
+                bal = row[tape_col] if d > 0 else 1.0 - row[tape_col]
                 if b0 - bal >= drop_pp:
                     known_at = ts + timedelta(minutes=5)
                     ticks = sub[(sub["ts"] >= known_at) & (sub["ts"] < actual_exit)]
@@ -573,28 +682,49 @@ def main() -> None:
     # ---- market data ----
     tapes: dict[str, pd.DataFrame] = {}
     panels: dict[str, pd.DataFrame] = {}
+    weights: dict[str, pd.Series] = {}
     coverage = {}
-    for index in ("NIFTY", "BANKNIFTY"):
-        if index not in set(sig["index"].astype(str)):
-            continue
+    symbols_by_index = {
+        idx: fetch_constituents(idx, refresh=args.refresh)
+        for idx in ("NIFTY", "BANKNIFTY")
+        if idx in set(sig["index"].astype(str))
+    }
+    all_symbols = sorted({s for syms in symbols_by_index.values() for s in syms})
+    float_shares = fetch_float_shares(all_symbols, refresh=args.refresh)
+    for index, symbols in symbols_by_index.items():
         print(f"Preparing {index} breadth ...", file=sys.stderr)
-        symbols = fetch_constituents(index, refresh=args.refresh)
         intra, daily = load_prices(index, symbols, start, end, refresh=args.refresh)
-        tape = build_breadth(intra, daily, symbols, HEAVYWEIGHTS.get(index, []))
+        ff_w = build_ff_weights(index, symbols, float_shares, intra)
+        weights[index] = ff_w
+        tape = build_breadth(intra, daily, symbols, HEAVYWEIGHTS.get(index, []),
+                             ff_weights=ff_w)
         tapes[index] = tape
         panels[index] = build_chg_panel(intra, daily, symbols)
         coverage[index] = {
             "symbols": len(symbols),
             "downloaded": intra["symbol"].nunique(),
+            "weighted": int(ff_w.notna().sum()),
             "bars": len(tape),
             "days": tape["day"].nunique() if not tape.empty else 0,
         }
 
-    p("\nDATA COVERAGE (Yahoo 5-minute, equal-weighted breadth)")
+    p("\nDATA COVERAGE (Yahoo 5-minute breadth: equal-weight + free-float weighted)")
     p("-" * 100)
-    p(f"{'Index':<12}{'Constituents':>14}{'With data':>12}{'5m bars':>10}{'Days':>7}")
+    p(f"{'Index':<12}{'Constituents':>14}{'With data':>12}{'Weighted':>10}"
+      f"{'5m bars':>10}{'Days':>7}")
     for idx, c in coverage.items():
-        p(f"{idx:<12}{c['symbols']:>14}{c['downloaded']:>12}{c['bars']:>10}{c['days']:>7}")
+        p(f"{idx:<12}{c['symbols']:>14}{c['downloaded']:>12}{c['weighted']:>10}"
+          f"{c['bars']:>10}{c['days']:>7}")
+
+    p("\nFREE-FLOAT MARKET-CAP WEIGHTS (float shares x last close, normalised)")
+    p("-" * 100)
+    p("  Source: free-float share counts (Yahoo/NSE shareholding data) x latest price.")
+    p("  Not the official NSE published weights (NSE API is blocked from this host);")
+    p("  audit CSVs: .cache/constituents/ff_weights_*.csv")
+    for idx, w in weights.items():
+        top = w.sort_values(ascending=False).head(5)
+        top_s = ", ".join(f"{s} {v*100:.1f}%" for s, v in top.items())
+        p(f"  {idx:<11} {top_s}")
 
     feat = attach_features(sig, tapes)
     if feat.empty:
@@ -603,18 +733,19 @@ def main() -> None:
     # ---- entry context per signal ----
     p("\nENTRY CONTEXT PER SIGNAL  (breadth = % of constituents moving in trade direction)")
     p("-" * 100)
-    hdr = (f"{'Date':<11}{'Time':<7}{'Index':<10}{'Dir':<4}"
-           f"{'Breadth':>9}{'Heavy':>9}{'Mom15':>9}{'Disp':>8}"
+    p("  Breadth = equal-weight % aligned | FFbrd = free-float-weighted % aligned")
+    hdr = (f"{'Date':<11} {'Time':<5} {'Index':<10}{'Dir':<4}"
+           f"{'Breadth':>8}{'FFbrd':>8}{'Heavy':>8}{'Mom15':>8}{'Disp':>7}"
            f"{'Arm':>6}{'NetR':>8}  Outcome")
     p(hdr)
     p("-" * 100)
     for _, r in feat.sort_values("entry_time").iterrows():
         t = pd.Timestamp(r["entry_time"])
-        reason = str(r.get("exit_reason", ""))[:24]
+        reason = str(r.get("exit_reason", ""))[:19]
         p(f"{t:%d-%b-%Y} {t:%H:%M} {str(r['index']):<10}{str(r['option_type']):<4}"
-          f"{fmt_pct(r['breadth_aligned']):>9}"
-          f"{fmt_pct(r['heavy_aligned']):>9}{fmt_pct(r['mom15_aligned']):>9}"
-          f"{r['disp']*100:>7.2f}%{str(r['tag']):>6}{fmt_r(r['net_r']):>8}  {reason}")
+          f"{r['breadth_aligned']*100:>7.1f}%{r['breadth_ff_aligned']*100:>7.1f}%"
+          f"{r['heavy_aligned']*100:>7.1f}%{r['mom15_aligned']*100:>7.1f}%"
+          f"{r['disp']*100:>6.2f}%{str(r['tag']):>6}{fmt_r(r['net_r']):>8}  {reason}")
 
     # ---- which constituents were driving the move ----
     p("\nCONSTITUENT LEADERS / LAGGARDS AT ENTRY (move vs previous close)")
@@ -640,67 +771,86 @@ def main() -> None:
     p("\nWINNERS vs LOSERS — what the constituents were doing at entry")
     p("-" * 100)
     feat["win"] = feat["net_r"] > 0
-    cols = ["breadth_aligned", "heavy_aligned", "mom15_aligned", "disp"]
-    p(f"{'Metric':<22}{'Winners':>12}{'Losers':>12}{'All':>12}")
-    for c in cols:
+    cols = [
+        ("breadth_aligned", "Entry breadth (equal)"),
+        ("breadth_ff_aligned", "Entry breadth (FF-wt)"),
+        ("heavy_aligned", "Heavyweight move"),
+        ("mom15_aligned", "Mom15 (equal)"),
+        ("mom15_ff_aligned", "Mom15 (FF-wt)"),
+        ("disp", "Dispersion"),
+    ]
+    p(f"{'Metric':<24}{'Winners':>12}{'Losers':>12}{'All':>12}")
+    for c, label in cols:
         w = feat.loc[feat["win"], c].mean()
         l = feat.loc[~feat["win"], c].mean()
         a = feat[c].mean()
         if c == "disp":
-            p(f"{c:<22}{w*100:>11.2f}%{l*100:>11.2f}%{a*100:>11.2f}%")
+            p(f"{label:<24}{w*100:>11.2f}%{l*100:>11.2f}%{a*100:>11.2f}%")
         else:
-            p(f"{c:<22}{fmt_pct(w):>12}{fmt_pct(l):>12}{fmt_pct(a):>12}")
-    p(f"{'Trades':<22}{int(feat['win'].sum()):>12}{int((~feat['win']).sum()):>12}{len(feat):>12}")
+            p(f"{label:<24}{fmt_pct(w):>12}{fmt_pct(l):>12}{fmt_pct(a):>12}")
+    p(f"{'Trades':<24}{int(feat['win'].sum()):>12}{int((~feat['win']).sum()):>12}{len(feat):>12}")
 
     # ---- breadth buckets ----
-    p("\nENTRY BREADTH BUCKETS -> OUTCOME")
-    p("-" * 100)
-    bt = bucket_table(feat, "breadth_aligned", [0, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0])
-    if not bt.empty:
-        p(f"{'Aligned breadth':<20}{'n':>5}{'Win rate':>11}{'Avg R':>10}{'Total R':>10}")
-        for idx, row in bt.iterrows():
-            p(f"{str(idx):<20}{int(row['n']):>5}{row['win_rate']*100:>10.1f}%"
-              f"{row['avg_r']:>+10.3f}{row['total_r']:>+10.2f}")
+    for title, col in (("EQUAL-WEIGHT ENTRY BREADTH BUCKETS -> OUTCOME", "breadth_aligned"),
+                       ("FREE-FLOAT-WEIGHTED ENTRY BREADTH BUCKETS -> OUTCOME", "breadth_ff_aligned")):
+        p(f"\n{title}")
+        p("-" * 100)
+        bt = bucket_table(feat, col, [0, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0])
+        if not bt.empty:
+            p(f"{'Aligned breadth':<20}{'n':>5}{'Win rate':>11}{'Avg R':>10}{'Total R':>10}")
+            for idx, row in bt.iterrows():
+                p(f"{str(idx):<20}{int(row['n']):>5}{row['win_rate']*100:>10.1f}%"
+                  f"{row['avg_r']:>+10.3f}{row['total_r']:>+10.2f}")
 
     # ---- rank correlations ----
     p("\nRANK CORRELATION WITH TRADE OUTCOME (Spearman, signal level)")
     p("-" * 100)
     for c, label in [
-        ("breadth_aligned", "entry aligned breadth"),
+        ("breadth_aligned", "entry breadth (equal-wt)"),
+        ("breadth_ff_aligned", "entry breadth (FF-weighted)"),
         ("heavy_aligned", "heavyweight move"),
-        ("mom15_aligned", "15-min constituent momentum"),
+        ("mom15_aligned", "15-min momentum (equal-wt)"),
+        ("mom15_ff_aligned", "15-min momentum (FF-wt)"),
         ("disp", "cross-sectional dispersion"),
-        ("breadth_drop_post", "post-entry breadth give-back"),
+        ("breadth_drop_post", "post-entry give-back (equal-wt)"),
+        ("breadth_ff_drop_post", "post-entry give-back (FF-wt)"),
     ]:
         sub = feat[[c, "net_r"]].dropna()
         if len(sub) >= 5:
             # Spearman = Pearson on ranks (scipy is not installed)
             rho = sub[c].rank().corr(sub["net_r"].rank())
-            p(f"  {label:<32} rho = {rho:+.2f}   (n={len(sub)})")
+            p(f"  {label:<34} rho = {rho:+.2f}   (n={len(sub)})")
 
     # ---- post-entry trajectory ----
-    p("\nPOST-ENTRY BREADTH TRAJECTORY (aligned breadth)")
-    p("-" * 100)
-    traj_cols = ["breadth_aligned", "breadth_aligned_+5", "breadth_aligned_+10",
-                 "breadth_aligned_+15", "breadth_aligned_+30", "breadth_aligned_min"]
-    p(f"{'Group':<12}" + "".join(f"{c.replace('breadth_aligned','t'):>9}" for c in traj_cols))
-    for label, mask in (("Winners", feat["win"]), ("Losers", ~feat["win"]), ("All", pd.Series(True, index=feat.index))):
-        vals = [feat.loc[mask, c].mean() for c in traj_cols]
-        p(f"{label:<12}" + "".join(f"{fmt_pct(v):>9}" for v in vals))
+    for title, prefix in (("POST-ENTRY BREADTH TRAJECTORY — EQUAL-WEIGHT", "breadth_aligned"),
+                          ("POST-ENTRY BREADTH TRAJECTORY — FREE-FLOAT WEIGHTED", "breadth_ff_aligned")):
+        p(f"\n{title}")
+        p("-" * 100)
+        traj_cols = [prefix, prefix + "_+5", prefix + "_+10",
+                     prefix + "_+15", prefix + "_+30", prefix + "_min"]
+        p(f"{'Group':<12}" + "".join(f"{c.replace(prefix, 't'):>9}" for c in traj_cols))
+        for label, mask in (("Winners", feat["win"]), ("Losers", ~feat["win"]),
+                            ("All", pd.Series(True, index=feat.index))):
+            vals = [feat.loc[mask, c].mean() for c in traj_cols]
+            p(f"{label:<12}" + "".join(f"{fmt_pct(v):>9}" for v in vals))
 
-    # deterioration before stop
-    losers = feat[~feat["win"]].dropna(subset=["breadth_drop_post"])
-    winners = feat[feat["win"]].dropna(subset=["breadth_drop_post"])
-    if len(losers) and len(winners):
-        p(f"\n  Breadth give-back after entry (entry breadth - post-entry minimum):")
-        p(f"    Losers : median {losers['breadth_drop_post'].median()*100:.1f} pp   "
-          f"mean {losers['breadth_drop_post'].mean()*100:.1f} pp")
-        p(f"    Winners: median {winners['breadth_drop_post'].median()*100:.1f} pp   "
-          f"mean {winners['breadth_drop_post'].mean()*100:.1f} pp")
-        det = ((losers["breadth_aligned_min"] < 0.40).mean()) * 100
-        detw = ((winners["breadth_aligned_min"] < 0.40).mean()) * 100
-        p(f"    Share of trades where aligned breadth fell below 40% before exit:")
-        p(f"      Losers {det:.0f}%   Winners {detw:.0f}%")
+    # deterioration before stop (equal and FF)
+    for label_w, col, min_col in (
+        ("equal-weight", "breadth_drop_post", "breadth_aligned_min"),
+        ("FF-weighted", "breadth_ff_drop_post", "breadth_ff_aligned_min"),
+    ):
+        losers = feat[~feat["win"]].dropna(subset=[col])
+        winners = feat[feat["win"]].dropna(subset=[col])
+        if len(losers) and len(winners):
+            p(f"\n  Breadth give-back after entry — {label_w} (entry breadth - post-entry min):")
+            p(f"    Losers : median {losers[col].median()*100:.1f} pp   "
+              f"mean {losers[col].mean()*100:.1f} pp")
+            p(f"    Winners: median {winners[col].median()*100:.1f} pp   "
+              f"mean {winners[col].mean()*100:.1f} pp")
+            det = ((losers[min_col] < 0.40).mean()) * 100
+            detw = ((winners[min_col] < 0.40).mean()) * 100
+            p(f"    Share of trades where aligned breadth fell below 40% before exit:")
+            p(f"      Losers {det:.0f}%   Winners {detw:.0f}%")
 
     # ---- filter simulation ----
     p("\nFILTER SIMULATION — skip trades with weak aligned breadth at entry")
@@ -727,8 +877,12 @@ def main() -> None:
     p("-" * 100)
     p("  Weak participation (< lo) and exhausted moves (> hi) are both skipped.")
     bands = [(0.40, 1.00), (0.40, 0.80), (0.45, 0.75), (0.50, 0.75), (0.50, 0.70)]
-    bfs = simulate_band_filter(feat, trades, bands)
-    if not bfs.empty:
+    for label, col in (("EQUAL-WEIGHT BREADTH", "breadth_aligned"),
+                       ("FREE-FLOAT-WEIGHTED BREADTH", "breadth_ff_aligned")):
+        p(f"  --- {label} ---")
+        bfs = simulate_band_filter(feat, trades, bands, breadth_col=col)
+        if bfs.empty:
+            continue
         p(f"{'Arm':<6}{'Band':>12}{'Kept':>7}{'Skipped':>9}{'Net P&L':>12}"
           f"{'Delta':>12}{'Win rate':>10}{'Avg R':>9}")
         for arm in ARMS:
@@ -736,9 +890,11 @@ def main() -> None:
             if sub.empty:
                 continue
             for _, r in sub.iterrows():
+                wr = f"{r['win_rate']*100:>9.1f}%" if pd.notna(r["win_rate"]) else f"{'n/a':>10}"
+                ar = f"{r['avg_r']:>+9.3f}" if pd.notna(r["avg_r"]) else f"{'n/a':>9}"
                 p(f"{arm:<6}{f'{r.lo*100:.0f}-{r.hi*100:.0f}%':>12}{int(r['kept']):>7}"
                   f"{int(r['skipped']):>9}{r['pnl']:>+12,.0f}{r['delta']:>+12,.0f}"
-                  f"{r['win_rate']*100:>9.1f}%{r['avg_r']:>+9.3f}")
+                  f"{wr}{ar}")
 
     # ---- breadth exit simulation ----
     p("\nBREADTH-DETERIORATION EXIT SIMULATION (premium path, loss-side only)")
@@ -787,6 +943,32 @@ def main() -> None:
                   f"{meta['net_pnl']:>+12,.0f}{t['pnl']:>+11,.0f}{t['delta']:>+11,.0f}"
                   f"  {str(meta['exit_reason'])[:28]}")
 
+    # ---- free-float-weighted breadth exit simulation ----
+    p("\n  Free-float-weighted breadth exit (same loss-side rule):")
+    ff_rows = []
+    for drop in (0.10, 0.15, 0.20):
+        sim = simulate_breadth_exit(feat, trades, tapes, drop,
+                                    breadth_col="breadth_ff_aligned",
+                                    tape_col="breadth_up_ff")
+        if sim.empty:
+            continue
+        for arm in ARMS:
+            s = sim[sim["tag"] == arm]
+            if s.empty:
+                continue
+            actual = trades[(trades["tag"] == arm) &
+                            (trades["trade_id"].isin(s["trade_id"]))]["net_pnl"].sum()
+            ff_rows.append({
+                "drop": drop, "arm": arm,
+                "triggered": int(s["triggered"].sum()), "n": len(s),
+                "pnl": s["pnl"].sum(), "delta": s["pnl"].sum() - float(actual),
+            })
+    if ff_rows:
+        p(f"{'Drop':>6}{'Arm':>6}{'Triggered':>11}{'Trades':>8}{'Net P&L':>13}{'Delta':>13}")
+        for r in ff_rows:
+            p(f"{r['drop']*100:>5.0f}%{r['arm']:>6}{r['triggered']:>11}{r['n']:>8}"
+              f"{r['pnl']:>+13,.0f}{r['delta']:>+13,.0f}")
+
     # ---- takeaways ----
     p("\nREAD-OUT")
     p("-" * 100)
@@ -803,6 +985,12 @@ def main() -> None:
     p("  * Use the 15pp exit as the conservative candidate and the band filter as")
     p("    an entry overlay, then forward-test both in paper before changing the")
     p("    live unit. Do not hard-code the 8pp threshold from this sample.")
+    p("  * Equal-weight vs free-float-weighted: the FF line shows whether the")
+    p("    large index drivers lead or lag the broad tail. In this sample the")
+    p("    FF-weighted middle-band filter was stronger (45-75% kept more edge),")
+    p("    while the equal-weight line had the stronger entry correlation and")
+    p("    breadth-deterioration exit signal (FF exit deltas were much weaker).")
+    p("    So FF weights help the entry gate; equal-weight helps the exit.")
     p("  * Everything here is in-sample on ~30 signals from ~3 weeks. Treat it as")
     p("    a hypothesis to validate, not as a proven rule.")
 
