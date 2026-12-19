@@ -103,6 +103,7 @@ import time as time_mod
 import urllib.request
 import uuid
 from shadow_early_exit import ShadowEarlyExitTracker
+from constituent_impact import fetch_constituent_impacts, format_constituent_impact
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields as dataclass_fields
@@ -196,6 +197,9 @@ GLOBAL_INDEX_TICKERS = [
 # How often (seconds) to re-fetch global indexes and re-log the trend. The
 # heartbeat runs every second, so this throttles the network calls.
 GLOBAL_INDEX_LOG_INTERVAL_SECONDS = 900   # 15 minutes
+# Constituent impact (NIFTY 50 / BANKNIFTY breadth + FF-weighted contributors),
+# log-only. Refreshed on the same 15-minute cadence as global indexes.
+CONSTITUENT_IMPACT_LOG_INTERVAL_SECONDS = 900
 # Each whole percent of weighted global move shifts the Nifty probability by
 # this many points (clamped 0..100). Baseline 50% = neutral.
 GLOBAL_INDEX_PROB_SCALE = 5.0
@@ -524,6 +528,14 @@ class StrategyConfig:
     global_index_trend: bool = False
     # Seconds between global-index re-fetches (default 900 = 15 min).
     global_index_log_interval_seconds: int = GLOBAL_INDEX_LOG_INTERVAL_SECONDS
+
+    # Constituent breadth / impact snapshot for NIFTY 50 / BANKNIFTY
+    # (log-only, fail-open). Uses cached FF weights and Yahoo 5m bars; logs
+    # the top FF-weighted contributors/detractors each refresh. OFF by
+    # default; enable with --constituent-impact or KITE_CONSTITUENT_IMPACT=1.
+    constituent_impact: bool = False
+    # Seconds between constituent-impact re-fetches (default 900 = 15 min).
+    constituent_impact_interval_seconds: int = CONSTITUENT_IMPACT_LOG_INTERVAL_SECONDS
 
     # Handbook rule 1: maximum daily loss 3-4% of capital, then stop for the day.
     # 3.5% never triggered in the 474-trade backtest (worst day was -3.13% of
@@ -1127,6 +1139,10 @@ class LivePaperTrader:
         self.global_index_nifty_prob: Optional[float] = None
         self.global_index_bias: str = "NEUTRAL"
         self._last_global_index_fetch: Optional[datetime] = None
+        # Constituent breadth / FF-weighted impact snapshots (log-only),
+        # keyed by index ("NIFTY"/"BANKNIFTY").
+        self.constituent_impact_snapshots: dict[str, dict] = {}
+        self._last_constituent_impact_fetch: Optional[datetime] = None
         self.day_realized_pnl = 0.0
         self.trading_halted_today = False
         self.halt_reason = ""
@@ -1239,6 +1255,8 @@ class LivePaperTrader:
             # startup and re-fetched on the heartbeat cadence so the Nifty
             # movement probability stays current through the session.
             self._fetch_global_index_trends()
+            # Constituent breadth/impact snapshot (log-only, fail-open).
+            self._fetch_constituent_impact()
 
             # Start the ntfy worker BEFORE the restore: the restore queues
             # alerts (booked / left open), and starting the worker afterwards
@@ -1537,6 +1555,38 @@ class LivePaperTrader:
         row["gi_nifty_up_prob_pct"] = self.global_index_nifty_prob
         row["gi_nifty_bias"] = self.global_index_bias
         return row
+
+    # ----------------------------------------------- constituent impact
+    def _fetch_constituent_impact(self) -> None:
+        """Log free-float-weighted constituent breadth/impact (log-only).
+
+        Fetch latest 5-minute Yahoo bars for NIFTY 50 / BANKNIFTY constituents
+        using the cached FF weights from constituent_analysis.py, then emit
+        one [CONSTITUENTS] line per index with breadth, FF-weighted move and
+        top positive/negative contributors. Fails OPEN: network/parse errors
+        are ignored and the trading loop continues unaffected. Runs on the
+        main (heartbeat) thread, never on the ticker thread.
+        """
+        if not self.cfg.constituent_impact or not YFINANCE_AVAILABLE:
+            return
+        now = now_ist()
+        if (self._last_constituent_impact_fetch is not None
+                and (now - self._last_constituent_impact_fetch).total_seconds()
+                < self.cfg.constituent_impact_interval_seconds):
+            return
+        self._last_constituent_impact_fetch = now
+        indices = [i for i in self.indices if i in ("NIFTY", "BANKNIFTY")]
+        if not indices:
+            return
+        try:
+            snapshots = fetch_constituent_impacts(indices)
+        except Exception as exc:
+            logging.debug("Constituent impact fetch failed: %s: %s",
+                          type(exc).__name__, exc)
+            return
+        for snap in snapshots:
+            self.constituent_impact_snapshots[snap["index"]] = snap
+            logging.info(format_constituent_impact(snap))
 
     def _warmup(self, index: str, notify: bool = True) -> bool:
         """Load recent 15m history so EMA50 / ADX are valid at the first live bar.
@@ -4832,6 +4882,8 @@ class LivePaperTrader:
         # Refresh the global-index trend snapshot on its own cadence so the
         # Nifty movement probability stays current through the session.
         self._fetch_global_index_trends()
+        # Constituent breadth/impact snapshot (log-only, fail-open).
+        self._fetch_constituent_impact()
 
         # Periodic daily.csv refresh: makes the row trustworthy intraday and
         # survives a crash; the session-end write is then just the final update.
@@ -5422,6 +5474,10 @@ def main() -> int:
                         help="log global-index trends (S&P 500, Dow, Nikkei, ... "
                              "via yfinance) and a Nifty movement probability "
                              "(default: KITE_GLOBAL_INDEX_TREND)")
+    parser.add_argument("--constituent-impact", action="store_true",
+                        help="log NIFTY 50/BANKNIFTY constituent breadth and "
+                             "top free-float-weighted impact contributors "
+                             "(log-only, fail-open; default: KITE_CONSTITUENT_IMPACT)")
     parser.add_argument("--max-daily-loss-pct", type=float, default=None,
                         help="rule 1: stop new entries after this %% of day-start capital "
                              "is lost (default: KITE_DAILY_LOSS_PCT or 3.5)")
@@ -5587,6 +5643,11 @@ def main() -> int:
                               or _env_flag("KITE_GLOBAL_INDEX_TREND"))
     global_index_interval = _env_int("KITE_GLOBAL_INDEX_INTERVAL",
                                      GLOBAL_INDEX_LOG_INTERVAL_SECONDS)
+    constituent_impact = bool(args.constituent_impact
+                              or _env_flag("KITE_CONSTITUENT_IMPACT"))
+    constituent_impact_interval = _env_int(
+        "KITE_CONSTITUENT_IMPACT_INTERVAL",
+        CONSTITUENT_IMPACT_LOG_INTERVAL_SECONDS)
     daily_pct = (args.max_daily_loss_pct if args.max_daily_loss_pct is not None
                  else _env_float("KITE_DAILY_LOSS_PCT", 3.5))
     trail_giveback = (args.trail_giveback if args.trail_giveback is not None
@@ -5765,6 +5826,8 @@ def main() -> int:
                          vix_required=args.require_vix,
                          global_index_trend=global_index_trend,
                          global_index_log_interval_seconds=global_index_interval,
+                         constituent_impact=constituent_impact,
+                         constituent_impact_interval_seconds=constituent_impact_interval,
                          daily_loss_limit=not args.no_daily_loss_limit,
                          max_daily_loss_pct=daily_pct / 100.0,
                          flatten_on_halt=flatten_on_halt,

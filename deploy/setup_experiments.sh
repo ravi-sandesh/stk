@@ -9,10 +9,11 @@
 #   expD = expC clone with --adx-heavy 45 (Rule 7 cap raised from 35) so the
 #          measured ADX 35-45 band (+0.364R/trade on the chain at expC exits)
 #          actually trades live; stop -8%; ADX > 45 stays blocked. Runs
-#          --shadow-tracking (log-only, no exit changes) and
+#          --shadow-tracking (log-only, no exit changes),
 #          --global-index-trend (logs S&P 500/Dow/Nikkei/... trends plus a
-#          Nifty movement probability). Uses the third Kite WebSocket
-#          (limit 3).
+#          Nifty movement probability) and --constituent-impact (logs NIFTY/
+#          BANKNIFTY constituent breadth and top FF-weighted contributors,
+#          log-only). Uses the third Kite WebSocket (limit 3).
 #
 # All arms share the post-scale ratchet (--trail-giveback 0.30): after the
 # +20% add, the stop trails 30% of the peak gain instead of holding a fixed
@@ -117,7 +118,7 @@ case "$MODE" in
     on)
         write_unit expB "$BASE/live_paper_trade_log_expB.csv" "$BASE/live_paper_trader_expB.log" 0.6 0.20 0.40
         write_unit expC "$BASE/live_paper_trade_log_expC.csv" "$BASE/live_paper_trader_expC.log" 0.6 0.10 0.30
-        write_unit expD "$BASE/live_paper_trade_log_expD.csv" "$BASE/live_paper_trader_expD.log" 1.0 0.08 0.30 "--adx-heavy 45 --shadow-tracking --global-index-trend --volume-confirm-mult 1.0 --volume-lookback 20 --mc-reentry-exit --mc-confirm-samples 2 --stagnation-stop --stagnation-minutes 45 --stagnation-mult-r 1.0"
+        write_unit expD "$BASE/live_paper_trade_log_expD.csv" "$BASE/live_paper_trader_expD.log" 1.0 0.08 0.30 "--adx-heavy 45 --shadow-tracking --global-index-trend --constituent-impact --volume-confirm-mult 1.0 --volume-lookback 20 --mc-reentry-exit --mc-confirm-samples 2 --stagnation-stop --stagnation-minutes 45 --stagnation-mult-r 1.0"
         write_timer expB 09:01:00
         # expC starts 60s after expB and expD 60s after expC: Kite's
         # historical_data limit is 3 req/s PER API KEY, and all bots fetch
