@@ -561,6 +561,42 @@ Hard-rule evidence (same 1-year signal set, corrected R):
     friction (~0.03R/trade). Add friction to the proxy next; the live exits
     need a few hundred trades before they can be judged.
 
+Late-entry 14:00 block A/B test (expE, enabled via --late-entry-ab-test):
+  -----------------------------------------------------------------------
+  Purpose:
+    * Re-test whether the 14:00 late-entry block hurts or helps. The 1-year
+      backtest showed it removes 32 signals worth +16.23R (P(block hurts)=
+      0.92, 95% CI -41.0..+6.1) — not statistically significant, but wide
+      enough that live data is needed before changing the rule.
+
+  Mechanics:
+    * Each trading day is deterministically assigned to BLOCK or NO_BLOCK
+      using MD5(date) % 2 == 0. All signals on a given day share the same
+      arm, avoiding within-day contamination.
+    * Assignment is deterministic: the same date always gets the same arm.
+      A reviewer can recompute it independently for any date.
+    * At startup, the bot logs a 5-trading-day schedule preview and today's
+      own arm, both tagged "[A/B TEST]".
+    * Every late-entry signal (candle close >= 14:00) logs its arm in the
+      [A/B] / [SKIP] log line and in the late_entry_ab_arm column of
+      signals.csv.
+    * TRADED / ABORTED rows for late entries also carry late_entry_ab_arm.
+
+  How to review (after several weeks of live paper data):
+    1. Grep the log for "[A/B TEST]" to see the schedule and today's arm.
+    2. In signals.csv, filter: skip_reason == 'late_entry'
+    3. Group by late_entry_ab_arm (BLOCK vs NO_BLOCK) and compare:
+       - count of signals
+       - sum of R (net_r) for the NO_BLOCK arm (traded late entries)
+       - win rate for the NO_BLOCK arm
+    4. Compare NO_BLOCK late-entry R against the 1-year backtest estimate
+       (+16.23R removed by blocking over the year). If live NO_BLOCK late
+       entries are consistently negative, keep the block. If consistently
+       positive, consider relaxing to 14:45 or removing it.
+
+  Decision: A/B test is ON in expE's systemd unit. Do not change the
+  14:00 block outside of this test until the live data is reviewed.
+
 Artifacts (CSV/log files are generated and gitignored):
   * backtest_soft_1y.py
   * backtest_soft_1y_signals.csv   (252 signal rows with all soft features)

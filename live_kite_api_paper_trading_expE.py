@@ -6574,6 +6574,34 @@ def main() -> int:
                  cfg.max_risk_per_trade / cfg.initial_capital * 100,
                  gate_txt, body_txt, adx_txt, late_txt, shadow_txt, lock_txt, dte_txt,
                  cfg.sl_pct * 100, cfg.target_pct * 100)
+
+    if cfg.late_entry_ab_test:
+        # Explicit, reviewable schedule: deterministic per-day arm for the
+        # next 5 trading days. Same day always gets the same arm (MD5 hash
+        # of ISO date), so a reviewer can cross-check signals.csv against
+        # this log.
+        from datetime import date as _date, timedelta as _td
+        ab_schedule = []
+        d = _date.today()
+        while len(ab_schedule) < 5:
+            if d.weekday() < 5:
+                day_str = d.isoformat()
+                arm = ("BLOCK"
+                       if int(hashlib.md5(day_str.encode()).hexdigest(), 16) % 2 == 0
+                       else "NO_BLOCK")
+                ab_schedule.append(f"{day_str}={arm}")
+            d += _td(days=1)
+        logging.info("[A/B TEST] late-entry block A/B test ON; per-day schedule: %s",
+                     " | ".join(ab_schedule))
+        logging.info("[A/B TEST] arm is recorded in late_entry_ab_arm on every "
+                     "signal row; filter signals.csv by late_entry_ab_arm and "
+                     "skip_reason='late_entry' to review.")
+        # Today's own arm, called out explicitly for same-day review.
+        _today_str = _date.today().isoformat()
+        _today_arm = ("BLOCK"
+                      if int(hashlib.md5(_today_str.encode()).hexdigest(), 16) % 2 == 0
+                      else "NO_BLOCK")
+        logging.info("[A/B TEST] today %s = %s", _today_str, _today_arm)
     vol_txt = (f"volume >= {cfg.volume_confirm_mult:.2f}x avg{cfg.volume_lookback}"
                if cfg.volume_confirm_mult else "volume filter off")
     mc_txt = (f"MC re-entry exit ({cfg.mc_confirm_samples} samples)"
