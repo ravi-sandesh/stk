@@ -2,7 +2,7 @@
 # =====================================================================
 # Parallel OCI paper experiments:
 #   expA = body filter OFF (baseline)      [RETIRED 2026-12-01]
-#   expB = body >= 0.60x avg8, -20% stop, +40% target
+#   expB = body >= 0.60x avg8, -20% stop, +40% target  [RETIRED 2026-12-19]
 #   expC = body >= 0.60x avg8, -10% stop, +30% target (same entries, same
 #          risk budget; the target differs so the two arms also answer
 #          "bank earlier or ride")
@@ -15,6 +15,8 @@
 #          BANKNIFTY constituent breadth and top FF-weighted contributors from
 #          the live Kite quote session, log-only). Uses the third Kite
 #          WebSocket (limit 3).
+#   expE = standalone expD clone in live_kite_api_paper_trading_expE.py,
+#          taking expB's 09:01 slot alongside expC and expD.
 #
 # All arms share the post-scale ratchet (--trail-giveback 0.30): after the
 # +20% add, the stop trails 30% of the peak gain instead of holding a fixed
@@ -31,20 +33,21 @@
 # higher hit rate on the trades both runs share. expC is now that experiment.
 #
 # expA and expB produced byte-identical results for 5 sessions, so expA was
-# retired to free a WebSocket. expD now uses that third connection (Kite
-# allows 3 concurrent WebSockets): expB + expC + expD exactly fill it, with
-# no reconnect headroom. expA's CSV/log/state files are left in place.
+# retired to free a WebSocket. expB was retired on 19 Dec 2026 so expE can run
+# alongside expC and expD (Kite allows 3 concurrent WebSockets): expE + expC +
+# expD exactly fill it, with no reconnect headroom. Retired CSV/log/state
+# files are left in place.
 #
 # Each arm gets its own systemd unit, trade CSV, log and position-state file.
 #
 # Usage: bash deploy/setup_experiments.sh <on|off|status> [banknifty_risk]
-#   on     -> write units + staggered timers (expB 09:01, expC 09:02,
-#             expD 09:03), disable expA and the single original bot, and start
-#             the arms now only if the session has not ended
+#   on     -> write units + staggered timers (expE 09:01, expC 09:02,
+#             expD 09:03), disable expA/expB and the single original bot, and
+#             start the arms now only if the session has not ended
 #   off    -> stop every arm, re-enable the single original bot
 #   status -> print unit/timer state and the last startup lines
 #
-# expC starts 60s after expB and expD 60s after expC on purpose: Kite's
+# expC starts 60s after expE and expD 60s after expC on purpose: Kite's
 # historical_data limit is 3 requests/second per API key (not per process),
 # and each bot fetches NIFTY/BANKNIFTY/VIX history during warm-up.
 #
@@ -58,8 +61,10 @@ RISK="${2:-9100}"
 BASE="${HOME}/stock"
 PY="$BASE/venv/bin/python"
 BOT="$BASE/live_kite_api_paper_trading.py"
+BOT_E="$BASE/live_kite_api_paper_trading_expE.py"
 
-write_unit() {   # $1=name  $2=csv  $3=log  $4=body_min  $5=sl_pct  $6=target_pct  $7=extra args (optional)
+write_unit() {   # $1=name  $2=csv  $3=log  $4=body_min  $5=sl_pct  $6=target_pct  $7=extra args (optional)  $8=bot script (optional)
+    local bot="${8:-$BOT}"
     sudo tee "/etc/systemd/system/mothercandle-$1.service" >/dev/null <<EOF
 [Unit]
 Description=Mother Candle paper trader ($1)
@@ -74,7 +79,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=TZ=Asia/Kolkata
 Environment=KITE_RISK_BANKNIFTY=$RISK
 Environment=KITE_SLIPPAGE=0.10
-ExecStart=$PY $BOT --log-csv $2 --log-file $3 --body-min $4 --sl-pct $5 --target-pct $6 --trail-giveback 0.30 ${7:-}
+ExecStart=$PY $bot --log-csv $2 --log-file $3 --body-min $4 --sl-pct $5 --target-pct $6 --trail-giveback 0.30 ${7:-}
 Restart=on-failure
 RestartSec=30
 # Backstop only: the bot exits itself at 15:40 IST (session_end).
@@ -103,13 +108,13 @@ EOF
 }
 
 show_status() {
-    for u in mothercandle.service mothercandle-expA.service mothercandle-expB.service mothercandle-expC.service mothercandle-expD.service; do
+    for u in mothercandle.service mothercandle-expA.service mothercandle-expB.service mothercandle-expC.service mothercandle-expD.service mothercandle-expE.service; do
         echo "$u -> $(systemctl is-active $u 2>/dev/null)"
     done
-    for t in mothercandle.timer mothercandle-expA.timer mothercandle-expB.timer mothercandle-expC.timer mothercandle-expD.timer; do
+    for t in mothercandle.timer mothercandle-expA.timer mothercandle-expB.timer mothercandle-expC.timer mothercandle-expD.timer mothercandle-expE.timer; do
         echo "$t -> enabled=$(systemctl is-enabled $t 2>/dev/null) active=$(systemctl is-active $t 2>/dev/null)"
     done
-    for arm in expA expB expC expD; do
+    for arm in expA expB expC expD expE; do
         echo "--- $arm startup ---"
         grep -E "Entry rules:|Trade log:|\[RESTORE\]" "$BASE/live_paper_trader_$arm.log" 2>/dev/null | tail -n 3
     done
@@ -117,11 +122,11 @@ show_status() {
 
 case "$MODE" in
     on)
-        write_unit expB "$BASE/live_paper_trade_log_expB.csv" "$BASE/live_paper_trader_expB.log" 0.6 0.20 0.40
         write_unit expC "$BASE/live_paper_trade_log_expC.csv" "$BASE/live_paper_trader_expC.log" 0.6 0.10 0.30
         write_unit expD "$BASE/live_paper_trade_log_expD.csv" "$BASE/live_paper_trader_expD.log" 1.0 0.08 0.30 "--adx-heavy 45 --shadow-tracking --global-index-trend --constituent-impact --volume-confirm-mult 1.0 --volume-lookback 20 --mc-reentry-exit --mc-confirm-samples 2 --stagnation-stop --stagnation-minutes 45 --stagnation-mult-r 1.0"
-        write_timer expB 09:01:00
-        # expC starts 60s after expB and expD 60s after expC: Kite's
+        write_unit expE "$BASE/live_paper_trade_log_expE.csv" "$BASE/live_paper_trader_expE.log" 1.0 0.08 0.30 "--adx-heavy 45 --shadow-tracking --global-index-trend --constituent-impact --volume-confirm-mult 1.0 --volume-lookback 20 --mc-reentry-exit --mc-confirm-samples 2 --stagnation-stop --stagnation-minutes 45 --stagnation-mult-r 1.0" "$BOT_E"
+        write_timer expE 09:01:00
+        # expC starts 60s after expE and expD 60s after expC: Kite's
         # historical_data limit is 3 req/s PER API KEY, and all bots fetch
         # NIFTY/BANKNIFTY/VIX history at startup. Firing them together risks
         # a rate-limit error that a failed warm-up used to swallow, leaving
@@ -129,29 +134,30 @@ case "$MODE" in
         write_timer expC 09:02:00
         write_timer expD 09:03:00
         sudo systemctl daemon-reload
-        # expA is retired: identical results to expB for 5 sessions. expD takes
-        # the freed third WebSocket (Kite allows 3); it stays the only other
-        # arm besides expB/expC.
+        # expA and expB are retired; expE takes expB's 09:01 slot and the
+        # third WebSocket alongside expC and expD.
         sudo systemctl disable --now mothercandle-expA.timer 2>/dev/null
         sudo systemctl disable --now mothercandle-expA.service 2>/dev/null
+        sudo systemctl disable --now mothercandle-expB.timer 2>/dev/null
+        sudo systemctl disable --now mothercandle-expB.service 2>/dev/null
         sudo systemctl disable --now mothercandle.timer 2>/dev/null
         sudo systemctl stop mothercandle.service 2>/dev/null
-        sudo systemctl enable mothercandle-expB.timer mothercandle-expC.timer mothercandle-expD.timer 2>/dev/null
+        sudo systemctl enable mothercandle-expE.timer mothercandle-expC.timer mothercandle-expD.timer 2>/dev/null
         # `enable` alone does not START a timer that was previously inactive
-        # (expC/expD are brand new), so arm all explicitly. `enable --now`
-        # would also start the service, which must not happen after 15:40.
-        sudo systemctl start mothercandle-expB.timer mothercandle-expC.timer mothercandle-expD.timer 2>/dev/null
+        # (expC/expD/expE), so arm all explicitly. `enable --now` would also
+        # start the service, which must not happen after 15:40.
+        sudo systemctl start mothercandle-expE.timer mothercandle-expC.timer mothercandle-expD.timer 2>/dev/null
         # Starting after 15:40 would exit immediately (session_end), so only
         # start now when there is still a session left.
         NOW=$(date +%H%M)
         if [ "$NOW" -lt 1540 ]; then
-            sudo systemctl restart mothercandle-expB.service mothercandle-expC.service mothercandle-expD.service
+            sudo systemctl restart mothercandle-expE.service mothercandle-expC.service mothercandle-expD.service
             sleep 5
         fi
         {
-            echo "MODE: on (BANKNIFTY risk Rs.$RISK, expA retired)"
+            echo "MODE: on (BANKNIFTY risk Rs.$RISK, expA/expB retired)"
             show_status
-            echo "Next expB timer: $(systemctl list-timers mothercandle-expB.timer --no-pager 2>/dev/null | grep expB | awk '{print $1, $2, $3, $4}')"
+            echo "Next expE timer: $(systemctl list-timers mothercandle-expE.timer --no-pager 2>/dev/null | grep expE | awk '{print $1, $2, $3, $4}')"
             echo "Next expC timer: $(systemctl list-timers mothercandle-expC.timer --no-pager 2>/dev/null | grep expC | awk '{print $1, $2, $3, $4}')"
             echo "Next expD timer: $(systemctl list-timers mothercandle-expD.timer --no-pager 2>/dev/null | grep expD | awk '{print $1, $2, $3, $4}')"
         } > /tmp/exp_setup.log 2>&1
@@ -162,9 +168,11 @@ case "$MODE" in
         sudo systemctl disable --now mothercandle-expB.timer 2>/dev/null
         sudo systemctl disable --now mothercandle-expC.timer 2>/dev/null
         sudo systemctl disable --now mothercandle-expD.timer 2>/dev/null
+        sudo systemctl disable --now mothercandle-expE.timer 2>/dev/null
         sudo systemctl disable --now mothercandle-expB.service 2>/dev/null
         sudo systemctl disable --now mothercandle-expC.service 2>/dev/null
         sudo systemctl disable --now mothercandle-expD.service 2>/dev/null
+        sudo systemctl disable --now mothercandle-expE.service 2>/dev/null
         sudo systemctl enable mothercandle.timer 2>/dev/null
         NOW=$(date +%H%M)
         if [ "$NOW" -lt 1540 ]; then
