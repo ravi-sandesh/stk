@@ -1,0 +1,445 @@
+================================================================================
+MOTHER CANDLE PAPER TRADING - STRATEGY V3
+Experiments D and E
+Updated: 2026-12-19
+================================================================================
+
+1. PURPOSE OF THIS DOCUMENT
+--------------------------------------------------------------------------------
+This document describes the current live paper-trading strategy for
+Experiment D (expD) and Experiment E (expE).
+
+Both experiments run the Mother Candle breakout strategy with the same
+risk, entry, scaling and exit rules. They are separate paper-trading arms
+so their trades and results can be compared independently.
+
+No real orders are placed. All trades are simulated and written to local
+CSV/text logs using simulated capital.
+
+Current live arms:
+  * expC - earlier arm retained for comparison
+  * expD - original expD strategy
+  * expE - standalone expD clone, now running in expB's old 09:01 slot
+
+Retired arms:
+  * expA - retired 2026-12-01
+  * expB - retired 2026-12-19 (replaced by expE)
+
+Kite allows three concurrent WebSocket connections. expE, expC and expD
+use exactly those three connections, so no fourth parallel arm should be
+started on the same Kite API key.
+
+
+2. INSTRUMENTS AND TIMEFRAME
+--------------------------------------------------------------------------------
+  * NIFTY 50 spot, 15-minute candles
+  * BANKNIFTY spot, 15-minute candles
+  * One position per index at a time
+  * Options used for paper entries:
+      - Bullish breakout: ATM Call (CE)
+      - Bearish breakout: ATM Put (PE)
+  * Expiry selection:
+      - Nearest expiry with at least 3 days to expiry
+      - Set by --min-dte / KITE_MIN_DTE (default 3)
+  * Trading session:
+      - Entries allowed from 09:30 to 15:15 IST
+      - Candle closes at or after 14:00 IST are blocked
+        (--no-late-entry-block / KITE_LATE_ENTRY_BLOCK=0 disables this)
+      - Forced square-off at 15:25 IST
+      - Bot exits cleanly at 15:40 IST
+
+
+3. CORE MOTHER CANDLE STRATEGY
+--------------------------------------------------------------------------------
+Mother candle definition:
+  * Candle body >= 1.5x the average body of the prior 8 candles
+  * Candle body >= 70% of the candle's high-low range
+  * The mother candle's high and low become the breakout levels
+  * Levels remain active for up to 50 bars
+
+Entry:
+  * Long: a later candle closes above the mother candle high while price
+    is on the correct side of EMA(50)
+  * Short: a later candle closes below the mother candle low while price
+    is on the correct side of EMA(50)
+  * Entry is taken in PAPER mode using the ATM option for the direction
+
+Indicators:
+  * EMA(50) for trend-side confirmation
+  * ADX(14) for Rule 7
+  * ATR(14) for the premium gate and shadow logging
+
+
+4. SHARED ENTRY FILTERS (expD and expE)
+--------------------------------------------------------------------------------
+Body filter:
+  * Breakout candle body >= 1.0x the prior 8-bar average body
+  * --body-min 1.0
+  * KITE_BODY_MIN default for expE = 1.0 (expD passes --body-min 1.0)
+
+Volume confirmation:
+  * Breakout candle volume >= 1.0x the prior 20-bar average volume
+  * Uses the front-month index futures volume because the spot index
+    volume is 0 on Kite
+  * --volume-confirm-mult 1.0 --volume-lookback 20
+
+Premium / ATR gate:
+  * ATM premium >= 2.5x the index ATR(14)
+  * --min-premium-atr 2.5
+  * Disabled when set to 0
+
+Rule 7 - ADX regime:
+  * ADX > 45 switches the index to PAPER mode
+  * ADX < 25 switches it back to LIVE mode
+  * For expD and expE the heavy threshold is raised to 45:
+      --adx-heavy 45
+      --adx-calm 25
+  * Signals while ADX > 45 are skipped; the 35-45 band is allowed to trade
+
+Rule 9 - India VIX filter:
+  * No new entries when India VIX < 10.0
+  * --vix-min 10.0 / KITE_VIX_MIN
+  * Fail-open by default if VIX data is unavailable
+  * --require-vix changes it to fail-closed
+
+Rule 1 - Daily loss kill switch:
+  * Stop new entries once portfolio mark-to-market loss reaches 3.5% of
+    day-start capital
+  * --max-daily-loss-pct 3.5 / KITE_DAILY_LOSS_PCT
+  * Default action: flatten all open positions when the limit is hit
+  * --no-flatten-on-halt keeps positions open but blocks new entries
+
+Late-session block:
+  * Candle closes at or after 14:00 IST are skipped by default
+  * Prevents late entries from being forced out at 15:25 before the trade
+    has time to work
+  * --no-late-entry-block disables the block
+
+
+5. POSITION SIZING AND RISK
+--------------------------------------------------------------------------------
+  * Starting paper capital: Rs.5,00,000 (default)
+  * NIFTY risk per trade: Rs.8,750 (1.75% of starting capital)
+  * BANKNIFTY risk per trade: Rs.9,100
+  * Both expD and expE run with KITE_RISK_BANKNIFTY=9100
+  * Lot size is read from the Kite instrument master
+  * Slippage: 0.10 premium points per side
+    (KITE_SLIPPAGE=0.10 on expD and expE)
+  * Margin check uses simulated capital unless --broker-margin is set
+
+
+6. EXIT RULES (expD and expE)
+--------------------------------------------------------------------------------
+Fixed exits:
+  * Stop loss: -8% of entry premium
+    (--sl-pct 0.08)
+  * Target: +30% of entry premium
+    (--target-pct 0.30)
+
+Scale-in:
+  * Trigger: +20% premium gain
+  * Requires entry premium >= Rs.75
+  * Adds 50% of the initial quantity, rounded DOWN to whole lots
+    (scale_qty_ratio = 0.5)
+  * A 1-lot position therefore adds 0 lots and does not scale
+
+Stop movement after scaling:
+  * scale_lock_pct = 0.5
+  * Locks 50% of the distance between entry and the scale gain
+  * The stop never moves against the trade
+
+Post-scale ratchet / trailing:
+  * Once the +20% trigger has been crossed, the stop trails at 30% of
+    the peak gain:
+        stop = max(stop, mfe - 0.30 * (mfe - entry))
+  * --trail-giveback 0.30
+  * The trail is armed at the +20% crossing even if no lots are added
+    or the add is margin-blocked (arm_trail_without_add=True)
+
+Mother-candle re-entry exit:
+  * Enabled on expD and expE (--mc-reentry-exit)
+  * If spot re-enters the mother candle for 2 consecutive samples, the
+    trade is treated as a failed breakout and exited
+  * --mc-confirm-samples 2
+
+Stagnation time stop:
+  * Enabled on expD and expE (--stagnation-stop)
+  * If an unscaled trade has not reached +1R within 45 minutes, exit
+  * --stagnation-minutes 45
+  * --stagnation-mult-r 1.0
+
+Forced exit:
+  * All open positions are squared off at 15:25 IST
+  * The process exits at 15:40 IST as a backstop
+
+
+7. EXPD - CONFIGURATION AND DEPLOYMENT
+--------------------------------------------------------------------------------
+Status:
+  * Active arm
+  * Uses the shared bot file:
+      /home/ubuntu/stock/live_kite_api_paper_trading.py
+
+Schedule:
+  * Starts at 09:03 IST, Monday-Friday
+  * systemd service: mothercandle-expD.service
+  * systemd timer:   mothercandle-expD.timer
+
+Outputs:
+  * Trade CSV: live_paper_trade_log_expD.csv
+  * Main log:  live_paper_trader_expD.log
+  * Derived files: *_signals.csv, *_daily.csv, *_path.csv, *_ohlc.csv,
+    *_trades.txt, *.positions.json
+
+Strategy parameters passed by systemd:
+  --log-csv /home/ubuntu/stock/live_paper_trade_log_expD.csv
+  --log-file /home/ubuntu/stock/live_paper_trader_expD.log
+  --body-min 1.0
+  --sl-pct 0.08
+  --target-pct 0.30
+  --trail-giveback 0.30
+  --adx-heavy 45
+  --shadow-tracking
+  --global-index-trend
+  --constituent-impact
+  --volume-confirm-mult 1.0
+  --volume-lookback 20
+  --mc-reentry-exit
+  --mc-confirm-samples 2
+  --stagnation-stop
+  --stagnation-minutes 45
+  --stagnation-mult-r 1.0
+
+Environment set by systemd:
+  KITE_RISK_BANKNIFTY=9100
+  KITE_SLIPPAGE=0.10
+
+
+8. EXPE - CONFIGURATION AND DEPLOYMENT
+--------------------------------------------------------------------------------
+Status:
+  * Active arm, replacing retired expB
+  * Standalone strategy file cloned from expD:
+      /home/ubuntu/stock/live_kite_api_paper_trading_expE.py
+  * Intended for expE-specific rule changes without modifying expD
+
+Schedule:
+  * Starts at 09:01 IST, Monday-Friday
+  * systemd service: mothercandle-expE.service
+  * systemd timer:   mothercandle-expE.timer
+
+Outputs:
+  * Trade CSV: live_paper_trade_log_expE.csv
+  * Main log:  live_paper_trader_expE.log
+  * Derived files: *_signals.csv, *_daily.csv, *_path.csv, *_ohlc.csv,
+    *_trades.txt, *.positions.json
+
+Trading rules:
+  * At present expE uses the same trading rules and defaults as expD.
+  * The expE file defaults already include the expD settings:
+      body >= 1.0x avg8
+      stop -8%
+      target +30%
+      ADX heavy cap 45
+      volume confirmation 1.0x over 20 bars
+      MC re-entry exit with 2 confirmations
+      45-minute stagnation stop at 1.0R
+      shadow tracking enabled
+      global-index trend logging enabled
+      constituent-impact logging enabled
+      Bank Nifty risk Rs.9,100
+      slippage 0.10 points per side
+
+Systemd command:
+  --log-csv /home/ubuntu/stock/live_paper_trade_log_expE.csv
+  --log-file /home/ubuntu/stock/live_paper_trader_expE.log
+  --body-min 1.0
+  --sl-pct 0.08
+  --target-pct 0.30
+  --trail-giveback 0.30
+  --adx-heavy 45
+  --shadow-tracking
+  --global-index-trend
+  --constituent-impact
+  --volume-confirm-mult 1.0
+  --volume-lookback 20
+  --mc-reentry-exit
+  --mc-confirm-samples 2
+  --stagnation-stop
+  --stagnation-minutes 45
+  --stagnation-mult-r 1.0
+
+Environment set by systemd:
+  KITE_RISK_BANKNIFTY=9100
+  KITE_SLIPPAGE=0.10
+
+
+9. EXPD VS EXPE - CURRENT DIFFERENCES
+--------------------------------------------------------------------------------
+Rule differences:
+  * None at present. expE is a standalone clone of expD with the same
+    entry, filter, sizing and exit rules.
+
+Operational differences:
+  * expD uses live_kite_api_paper_trading.py
+  * expE uses live_kite_api_paper_trading_expE.py
+  * expD starts at 09:03 IST
+  * expE starts at 09:01 IST (expB's former slot)
+  * Separate trade CSV, logs, signals, paths, OHLC and position-state files
+  * Separate systemd units and timers
+
+Reason for keeping both:
+  * expD remains the existing reference arm.
+  * expE is the new editable fork for future strategy experiments.
+  * Any future rule change made only in the expE file will create a clean
+    comparison against expD while expE already has an independent history.
+
+Startup stagger:
+  * expE 09:01, expC 09:02, expD 09:03
+  * Kite historical_data is limited to 3 requests/second per API key and
+    each bot fetches history during warm-up, so staggered starts avoid
+    rate-limit conflicts.
+
+
+10. LOG-ONLY OBSERVABILITY FEATURES
+--------------------------------------------------------------------------------
+These features write information to logs/daily files only. They never gate
+entries or exits and must remain fail-open.
+
+Shadow tracking (--shadow-tracking):
+  * Replays each open trade through hypothetical early-exit variants
+  * Appends sh_* fields to the trade ledger
+  * Does not change live exits
+
+Global-index trend logging (--global-index-trend):
+  * Fetches global indexes via yfinance on a 15-minute cadence aligned to
+    wall-clock marks (09:15, 09:30, ...), plus a startup snapshot
+  * Kite Connect only carries Indian instruments, so the non-Indian global
+    indexes remain yfinance-sourced; Nifty/Bank Nifty are listed for
+    comparison only (weight 0)
+  * Logs index prices, changes and UP/DOWN/FLAT trends
+  * Derives a Nifty movement probability and BULLISH/BEARISH/NEUTRAL bias
+  * Also logs an Asia-led scheme (Nikkei 225 + Hang Seng, the best 2y
+    cross-correlation with Nifty next-day returns) as soft context
+  * Informational only
+
+Constituent impact logging (--constituent-impact):
+  * Uses the bot's existing Kite quote session (NOT Yahoo/yfinance)
+  * One batched quote request for NIFTY 50 and BANKNIFTY constituents
+  * Logs breadth, FF-weighted impact and top positive/negative contributors
+  * Snapshot cadence: every 15 minutes aligned to 15m candle closes
+    (e.g. 09:15, 09:30, 09:45), plus one immediate startup snapshot
+  * A fresh snapshot is also taken at every signal evaluation so entry
+    filters use data aligned with the signal bar
+  * Uses cached free-float weights from constituent_analysis.py
+  * ff_move_pct is renormalized by the weight actually covered by priced
+    constituents, so missing quotes don't understate the move
+  * Format:
+      [CONSTITUENTS] NIFTY ... | breadth up ...% | FF-wtd impact ...%
+      [CONSTITUENTS-DETAIL] NIFTY | ... (expE soft bundle)
+  * Log-only, fail-open, and independent of the 15-minute global-index log
+
+Soft observability bundle (expE --soft-observability / KITE_SOFT_OBSERVABILITY,
+ON by default; --no-soft-observability disables it):
+  All of the following are log-only and never gate entries or exits.
+  * Sector contribution & heavyweight decomposition: cached Industry map
+    gives sector weight/impact; static top-5 FF weights vs the other 45
+    are split into top5_impact_pp / rest_impact_pp.
+  * Breadth divergence flag: index day move direction vs constituent
+    breadth at the same candle (index_up_breadth_weak /
+    index_down_breadth_strong / aligned_*), logged as [SOFT] on divergence
+    and as breadth_divergence in signals.csv.
+  * Equal-weighted vs FF-weighted breadth: breadth_pct (EW) vs
+    ff_breadth_pct (FF share up), gap and divergence flag.
+  * Smoothed breadth: breadth_ma3 / breadth_ma5 over recent 15m snapshots.
+  * Breadth excluding top-5 constituents: breadth_ex_top5_pct and
+    ff_move_ex_top5_pct.
+  * Asia-led global scheme: global_asia_move_pct / prob / bias.
+  * FII/DII daily flows: public NSE endpoint cached on disk (Kite has no
+    FII/DII feed), logged as [FLOWS], fields fii_net_cr/dii_net_cr.
+  * Options positioning: nearest-expiry ATM-straddle OI via one batched
+    Kite quote gives PCR(OI) and a Black-Scholes gamma-exposure proxy
+    (India VIX as IV proxy because Kite has no greeks/IV), logged as
+    [OPTIONS], fields pcr_oi/gex_proxy_cr.
+  * Daily advance-decline line / McClellan oscillator / 52-week new
+    highs and lows / % above 200DMA from cached daily constituent closes,
+    attached to signals.csv and daily.csv.
+  * Expiry & rebalance calendar: days_to_expiry, is_expiry_day,
+    is_monthly_expiry, and semi-annual Nifty rebalance window
+    (announcement Feb/Aug, effective Mar/Sep).
+  * A comma-joined soft_alerts column flags active divergences/expiry/
+    rebalance context on each signal row.
+
+11. ENTRY FILTERS: GLOBAL-INDEX SIGNAGE + CONSTITUENT WEIGHTAGE (expE)
+--------------------------------------------------------------------------------
+expE adds entry filters using global-index signage and constituent
+weightage on top of expD's rules. Both filters run in "soft" mode by
+default: they log skip reasons but do NOT block trades. This lets you
+measure whether the filters would have helped or hurt before promoting
+them to hard filters.
+
+Mode (--entry-filter-mode, KITE_ENTRY_FILTER_MODE):
+  * "soft" (default): log filter decisions in signals.csv but still take
+    the trade. Use this to measure filter effectiveness.
+  * "hard": actually block entries flagged by the filters.
+  * "off": skip the filters entirely.
+
+Global-index entry filter:
+  * A LONG is flagged when global-index bias is BEARISH.
+  * A SHORT is flagged when global-index bias is BULLISH.
+  * NEUTRAL bias flags neither side.
+  * Bias is derived from the weighted 1-day change of S&P 500, Dow, Nasdaq,
+    Nikkei, Hang Seng, FTSE, DAX, crude oil and USD/INR (via yfinance;
+    Indian indexes Nifty/BankNifty are listed for comparison only, weight 0).
+  * Recorded in signals.csv as global_bias and global_prob.
+
+Constituent entry filter:
+  * Uses the cached free-float-weighted constituent snapshot from Kite quotes.
+  * Breadth threshold (--constituent-entry-breadth, default 50.0%):
+      - LONG: constituent breadth up must be >= 50.0%
+      - SHORT: constituent breadth up must be <= 50.0%
+  * FF-weighted impact threshold (--constituent-entry-ff, default 0.0% pts):
+      - LONG: ff_move_pct must be >= 0.0% (weighted move in long direction)
+      - SHORT: ff_move_pct must be <= 0.0% (weighted move in short direction)
+  * ff_move_pct is renormalized by the weight actually covered by priced
+    constituents (missing quotes don't understate the move).
+  * Recorded in signals.csv as constituent_breadth_pct and
+    constituent_ff_move_pct.
+
+Both filters are evaluated at candle-close, alongside the body, volume, ADX
+PAPER-mode, VIX and daily-loss checks. Every signal row records
+entry_filter_mode, filter_would_block, filter_reasons, filter_reason_codes,
+global_bias/global_prob and constituent_breadth_pct/constituent_ff_move_pct.
+In "hard" mode a flagged signal is logged as SKIPPED with
+skip_reason=global_bias_bearish, global_bias_bullish, or
+constituent_misaligned and never reaches _enter. In "soft" mode no extra row
+is written: the single TRADED/ABORTED row carries filter_would_block=True so
+the filter can be evaluated offline without duplicate signal rows.
+
+
+12. TOKEN REFRESH AND DAILY STARTUP
+--------------------------------------------------------------------------------
+  * Kite access tokens expire daily.
+  * Run ./daily_start.sh before market open to refresh the token and
+    restart the enabled experiment arms.
+  * daily_start.sh detects enabled expB/expC/expD/expE timers and only
+    restarts those arms; retired or disabled arms are not started.
+  * The token-refresh reminder timer runs at 08:20 and 08:55 IST on
+    weekdays via mothercandle-tokencheck.timer.
+  * Unit configuration is deployed with:
+        bash deploy/setup_experiments.sh on
+    This disables expA/expB and the original single arm, enables expC,
+    expD and expE, and writes their service/timer units.
+
+
+13. SAFETY AND SCOPE
+--------------------------------------------------------------------------------
+  * Paper trading only. The bot never submits real broker orders.
+  * A paper "LIVE" status means simulated accounting is active, not a
+    real-money order.
+  * If market data or optional observability features fail, the bot keeps
+    trading with the safest available paper behavior unless an explicit
+    fail-closed option such as --require-vix is enabled.
+  * Rule 1 daily loss halt, forced 15:25 square-off and position recovery
+    on restart remain in force for both expD and expE.
+================================================================================

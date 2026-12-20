@@ -27,6 +27,7 @@ import json
 import logging
 import math
 import os
+from datetime import date, datetime
 from pathlib import Path
 from typing import Iterable, Optional
 from zoneinfo import ZoneInfo
@@ -35,6 +36,10 @@ import pandas as pd
 
 BASE_DIR = Path(__file__).resolve().parent
 WEIGHTS_DIR = BASE_DIR / ".cache" / "constituents"
+DAILY_CACHE_DIRS = (
+    BASE_DIR / ".cache" / "breadth_2y",
+    BASE_DIR / ".cache" / "constituents",
+)
 ENV_FILE = BASE_DIR / ".env"
 TOKEN_FILE = BASE_DIR / "access_token.txt"
 IST = ZoneInfo("Asia/Kolkata")
@@ -43,9 +48,18 @@ INDEX_WEIGHT_FILES = {
     "NIFTY": "ff_weights_nifty.csv",
     "BANKNIFTY": "ff_weights_banknifty.csv",
 }
+INDEX_META_FILES = {
+    "NIFTY": "constituents_nifty.csv",
+    "BANKNIFTY": "constituents_banknifty.csv",
+}
 
 DEFAULT_TOP = 3
 QUOTE_TIMEOUT_SECONDS = 10.0
+BREADTH_WEIGHT_DIVERGENCE_PCT = 10.0
+NEW_HIGH_LOW_WINDOW_DAYS = 252
+
+_DAILY_PANEL_CACHE: dict[tuple, Optional[pd.DataFrame]] = {}
+_DAILY_REGIME_CACHE: dict[tuple, Optional[dict]] = {}
 
 
 def load_weights(index: str, weights_dir: Path = WEIGHTS_DIR) -> pd.DataFrame:
@@ -66,6 +80,192 @@ def load_weights(index: str, weights_dir: Path = WEIGHTS_DIR) -> pd.DataFrame:
     df["weight"] = pd.to_numeric(df["weight"], errors="coerce")
     df = df.dropna(subset=["symbol", "weight"])
     return df.reset_index(drop=True)
+
+
+def load_industries(index: str,
+                    meta_dir: Path = WEIGHTS_DIR) -> dict[str, str]:
+    """Load symbol -> industry mapping from cached NSE constituent metadata."""
+    filename = INDEX_META_FILES.get(str(index).upper())
+    if not filename:
+        return {}
+    path = Path(meta_dir) / filename
+    if not path.exists():
+        return {}
+    try:
+        df = pd.read_csv(path)
+    except Exception:
+        return {}
+    cols = {str(c).strip().lower(): c for c in df.columns}
+    sym_col = cols.get("symbol")
+    ind_col = cols.get("industry") or cols.get("sector")
+    if not sym_col or not ind_col:
+        return {}
+    out: dict[str, str] = {}
+    for sym, ind in zip(df[sym_col], df[ind_col]):
+        sym_s = str(sym).strip()
+        if not sym_s or sym_s.lower() == "nan":
+            continue
+        ind_s = str(ind).strip() if ind is not None else ""
+        if not ind_s or ind_s.lower() == "nan":
+            ind_s = "Unknown"
+        out[sym_s] = ind_s
+    return out
+
+
+def _read_daily_pivot(path: Path) -> Optional[pd.DataFrame]:
+    """Read a daily constituent CSV of any supported schema into date x symbol."""
+    try:
+        header = pd.read_csv(path, nrows=0)
+    except Exception:
+        return None
+    cols = {str(c).strip().lower(): c for c in header.columns}
+    sym_col = cols.get("symbol")
+    close_col = cols.get("close") or cols.get("adj close")
+    ts_col = cols.get("ts") or cols.get("datetime") or cols.get("date")
+    if not sym_col or not close_col or not ts_col:
+        return None
+    try:
+        df = pd.read_csv(path, usecols=[ts_col, close_col, sym_col])
+    except Exception:
+        return None
+    df = df.rename(columns={ts_col: "ts", close_col: "close", sym_col: "symbol"})
+    ts = pd.to_datetime(df["ts"], errors="coerce", utc=True)
+    df["date"] = ts.dt.tz_convert(IST).dt.date
+    df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    df["symbol"] = df["symbol"].astype(str).str.strip()
+    df = df.dropna(subset=["date", "close", "symbol"])
+    if df.empty:
+        return None
+    panel = df.pivot_table(index="date", columns="symbol",
+                           values="close", aggfunc="last").sort_index()
+    return panel if not panel.empty else None
+
+
+def load_daily_panel(symbols: Iterable[str],
+                     cache_dirs: Iterable[Path] = DAILY_CACHE_DIRS
+                     ) -> Optional[pd.DataFrame]:
+    """Load the best cached daily close panel covering the given symbols.
+
+    Prefers the candidate file with the largest symbol overlap, then the most
+    recent/longest history. Read-only and fail-open; returns None if no usable
+    daily cache is found.
+    """
+    wanted = {str(s).strip() for s in symbols if str(s).strip()}
+    if not wanted:
+        return None
+    key = tuple(sorted(wanted))
+    if key in _DAILY_PANEL_CACHE:
+        return _DAILY_PANEL_CACHE[key]
+    best_panel = None
+    best_score = (-1, -1, -1)
+    for directory in cache_dirs:
+        directory = Path(directory)
+        if not directory.exists():
+            continue
+        for path in sorted(directory.glob("*daily*.csv")):
+            # Cheap overlap check on the symbol column before loading prices.
+            try:
+                header = pd.read_csv(path, nrows=0)
+                hcols = {str(c).strip().lower(): c for c in header.columns}
+                sym_col = hcols.get("symbol")
+                if sym_col:
+                    syms = pd.read_csv(path, usecols=[sym_col],
+                                       dtype=str)[sym_col].dropna()
+                    syms = {str(s).strip() for s in syms.unique()}
+                    if not (syms & wanted):
+                        continue
+            except Exception:
+                continue
+            panel = _read_daily_pivot(path)
+            if panel is None or panel.empty:
+                continue
+            keep = [c for c in panel.columns if c in wanted]
+            if not keep:
+                continue
+            sub = panel[keep].dropna(how="all")
+            if sub.empty:
+                continue
+            score = (len(keep), str(sub.index.max()), len(sub))
+            if score > best_score:
+                best_score = score
+                best_panel = sub
+    _DAILY_PANEL_CACHE[key] = best_panel
+    return best_panel
+
+
+def compute_daily_regime(index: str, weights: pd.DataFrame,
+                         cache_dirs: Iterable[Path] = DAILY_CACHE_DIRS
+                         ) -> Optional[dict]:
+    """Daily A-D line, McClellan oscillator and 52-week new highs/lows.
+
+    Computed from the cached daily constituent closes (last available session).
+    This is slow-moving, log-only regime context, not an intraday entry signal.
+    """
+    if weights is None or weights.empty:
+        return None
+    symbols = sorted({str(s).strip() for s in weights["symbol"]})
+    key = (str(index).upper(), tuple(symbols))
+    panel = load_daily_panel(symbols, cache_dirs=cache_dirs)
+    if panel is None or panel.empty:
+        return None
+    last_date = panel.index[-1]
+    cache_key = key + (str(last_date), len(panel.index))
+    if cache_key in _DAILY_REGIME_CACHE:
+        return _DAILY_REGIME_CACHE[cache_key]
+    panel = panel.sort_index()
+    diffs = panel.diff()
+    net = ((diffs > 0).sum(axis=1) - (diffs < 0).sum(axis=1)).fillna(0.0)
+    adv_series = (diffs > 0).sum(axis=1)
+    dec_series = (diffs < 0).sum(axis=1)
+    ad_line = net.cumsum()
+    ema19 = net.ewm(span=19, adjust=False).mean()
+    ema39 = net.ewm(span=39, adjust=False).mean()
+    mcclellan = ema19 - ema39
+    mcclellan_sum = mcclellan.cumsum()
+
+    latest_diff = diffs.iloc[-1]
+    advances = int((latest_diff > 0).sum())
+    declines = int((latest_diff < 0).sum())
+    unchanged = int((latest_diff == 0).sum())
+
+    new_highs = new_lows = None
+    pct_above_200dma = None
+    if len(panel) >= 60:
+        window = min(NEW_HIGH_LOW_WINDOW_DAYS, len(panel))
+        min_periods = min(60, window)
+        roll_max = panel.rolling(window=window, min_periods=min_periods).max()
+        roll_min = panel.rolling(window=window, min_periods=min_periods).min()
+        latest = panel.iloc[-1]
+        hi_ref = roll_max.iloc[-1]
+        lo_ref = roll_min.iloc[-1]
+        valid_hi = latest.notna() & hi_ref.notna()
+        valid_lo = latest.notna() & lo_ref.notna()
+        new_highs = int(((latest >= hi_ref) & valid_hi).sum())
+        new_lows = int(((latest <= lo_ref) & valid_lo).sum())
+        ma_len = min(200, max(20, len(panel) // 2))
+        ma = panel.rolling(window=ma_len, min_periods=ma_len).mean().iloc[-1]
+        valid_ma = latest.notna() & ma.notna()
+        if int(valid_ma.sum()) > 0:
+            pct_above_200dma = (float((latest > ma)[valid_ma].sum())
+                                / float(valid_ma.sum()) * 100.0)
+
+    result = {
+        "asof": str(last_date),
+        "n_symbols": int(panel.shape[1]),
+        "days": int(len(panel.index)),
+        "advances": advances,
+        "declines": declines,
+        "unchanged": unchanged,
+        "net_advances": advances - declines,
+        "ad_line": float(ad_line.iloc[-1]),
+        "mcclellan_osc": float(mcclellan.iloc[-1]),
+        "mcclellan_sum": float(mcclellan_sum.iloc[-1]),
+        "new_highs_52w": new_highs,
+        "new_lows_52w": new_lows,
+        "pct_above_200dma": pct_above_200dma,
+    }
+    _DAILY_REGIME_CACHE[cache_key] = result
+    return result
 
 
 def _positive_float(value) -> Optional[float]:
@@ -146,8 +346,10 @@ def fetch_latest_changes(kite, symbols: Iterable[str]) -> pd.DataFrame:
 def compute_index_impact(index: str, changes: pd.DataFrame,
                          weights: Optional[pd.DataFrame] = None,
                          weights_dir: Path = WEIGHTS_DIR,
-                         top: int = DEFAULT_TOP) -> Optional[dict]:
-    """Compute breadth and FF-weighted impact for one index."""
+                         top: int = DEFAULT_TOP,
+                         industries: Optional[dict[str, str]] = None
+                         ) -> Optional[dict]:
+    """Compute breadth and FF-weighted impact (plus soft decomposition fields)."""
     if weights is None:
         weights = load_weights(index, weights_dir=weights_dir)
     if changes is None or changes.empty:
@@ -156,11 +358,62 @@ def compute_index_impact(index: str, changes: pd.DataFrame,
     merged = merged.dropna(subset=["weight", "price", "prev_close", "chg_pct"])
     if merged.empty:
         return None
+    merged["symbol"] = merged["symbol"].astype(str)
     merged["impact_pp"] = merged["weight"] * merged["chg_pct"]
     up = int((merged["chg_pct"] > 0).sum())
     n_valid = int(len(merged))
     total_w = float(weights["weight"].sum())
     covered_w = float(merged["weight"].sum())
+    # Renormalize the FF-weighted move by the weight actually covered by
+    # priced constituents. If only 80% of the index weight has quotes, the
+    # raw sum(weight * chg_pct) understates the move; dividing by covered_w
+    # restores it to the scale of the full index.
+    ff_move_pct = float(merged["impact_pp"].sum() / covered_w) if covered_w > 0 else 0.0
+    breadth_pct = up / n_valid * 100.0
+
+    # Equal-weighted vs free-float-weighted breadth (soft observability).
+    up_weight = float(merged.loc[merged["chg_pct"] > 0, "weight"].sum())
+    ff_breadth_pct = (up_weight / covered_w * 100.0) if covered_w > 0 else 0.0
+    breadth_gap_pct = ff_breadth_pct - breadth_pct
+
+    # Heavyweight decomposition: static top-5 FF weights vs the rest.
+    ranked = weights.sort_values("weight", ascending=False)
+    top5_symbols = [str(s) for s in ranked["symbol"].head(5)]
+    top5_weight_total = float(ranked["weight"].head(5).sum())
+    in_top5 = merged["symbol"].isin(top5_symbols)
+    top5_rows = merged[in_top5]
+    rest_rows = merged[~in_top5]
+    top5_weight_pct = float(top5_rows["weight"].sum()) * 100.0
+    top5_impact_pp = float(top5_rows["impact_pp"].sum())
+    rest_impact_pp = float(rest_rows["impact_pp"].sum())
+    rest_n = int(len(rest_rows))
+    rest_up = int((rest_rows["chg_pct"] > 0).sum()) if rest_n else 0
+    breadth_ex_top5_pct = (rest_up / rest_n * 100.0) if rest_n else None
+    rest_covered_w = float(rest_rows["weight"].sum())
+    ff_move_ex_top5_pct = (
+        float(rest_rows["impact_pp"].sum() / rest_covered_w)
+        if rest_covered_w > 0 else None)
+
+    # Sector contribution decomposition.
+    if industries is None:
+        try:
+            industries = load_industries(index, meta_dir=weights_dir)
+        except Exception:
+            industries = {}
+    sector_map = {str(k): str(v) for k, v in (industries or {}).items()}
+    merged["sector"] = merged["symbol"].map(
+        lambda s: sector_map.get(s, "Unknown"))
+    sectors: list[dict] = []
+    for sector, grp in merged.groupby("sector"):
+        sectors.append({
+            "sector": str(sector),
+            "weight_pct": float(grp["weight"].sum()) * 100.0,
+            "impact_pp": float(grp["impact_pp"].sum()),
+            "n": int(len(grp)),
+            "n_up": int((grp["chg_pct"] > 0).sum()),
+        })
+    sectors.sort(key=lambda r: abs(r["impact_pp"]), reverse=True)
+
     asof_vals = ([str(x) for x in merged["asof"].dropna()]
                  if "asof" in merged.columns else [])
     asof = max(asof_vals) if asof_vals else ""
@@ -183,9 +436,21 @@ def compute_index_impact(index: str, changes: pd.DataFrame,
         "n": n_valid,
         "n_total": int(len(weights)),
         "weight_coverage": (covered_w / total_w * 100.0) if total_w > 0 else 0.0,
-        "breadth_pct": up / n_valid * 100.0,
+        "breadth_pct": breadth_pct,
         "n_up": up,
-        "ff_move_pct": float(merged["impact_pp"].sum()),
+        "ff_move_pct": ff_move_pct,
+        "ff_breadth_pct": ff_breadth_pct,
+        "breadth_gap_pct": breadth_gap_pct,
+        "breadth_weight_divergence": bool(
+            abs(breadth_gap_pct) >= BREADTH_WEIGHT_DIVERGENCE_PCT),
+        "top5_symbols": top5_symbols,
+        "top5_weight_pct": top5_weight_pct,
+        "top5_weight_total_pct": top5_weight_total * 100.0,
+        "top5_impact_pp": top5_impact_pp,
+        "rest_impact_pp": rest_impact_pp,
+        "breadth_ex_top5_pct": breadth_ex_top5_pct,
+        "ff_move_ex_top5_pct": ff_move_ex_top5_pct,
+        "sectors": sectors,
         "top_pos": _pack(pos),
         "top_neg": _pack(neg),
         "asof": asof,
@@ -208,6 +473,49 @@ def format_constituent_impact(snap: dict) -> str:
         f"top +: {legs(snap['top_pos'])} | top -: {legs(snap['top_neg'])} | "
         f"asof {snap['asof']}"
     )
+
+
+def format_constituent_detail(snap: dict) -> str:
+    """Second log line with the softer decomposition / regime fields."""
+    parts: list[str] = []
+    ff_breadth = snap.get("ff_breadth_pct")
+    gap = snap.get("breadth_gap_pct")
+    if ff_breadth is not None:
+        parts.append(
+            f"EW breadth {snap.get('breadth_pct', 0.0):.1f}% vs FF breadth "
+            f"{ff_breadth:.1f}% (gap {gap:+.1f}pp)")
+    ex_b = snap.get("breadth_ex_top5_pct")
+    ex_ff = snap.get("ff_move_ex_top5_pct")
+    if ex_b is not None:
+        ff_txt = f" / FF {ex_ff:+.2f}%" if ex_ff is not None else ""
+        parts.append(f"ex-top5 breadth {ex_b:.1f}%{ff_txt}")
+    if snap.get("top5_weight_pct") is not None:
+        parts.append(
+            f"top5 w {snap.get('top5_weight_pct', 0.0):.1f}% impact "
+            f"{snap.get('top5_impact_pp', 0.0):+.2f}pp | rest "
+            f"{snap.get('rest_impact_pp', 0.0):+.2f}pp")
+    sectors = snap.get("sectors") or []
+    if sectors:
+        top_secs = sectors[:4]
+        parts.append("sectors: " + ", ".join(
+            f"{s['sector']} {s['impact_pp']:+.2f}pp/{s['weight_pct']:.0f}%"
+            for s in top_secs))
+    daily = snap.get("daily_regime")
+    if daily:
+        nh = daily.get("new_highs_52w")
+        nl = daily.get("new_lows_52w")
+        nh_txt = f"{nh}/{nl}" if nh is not None and nl is not None else "n/a"
+        above = daily.get("pct_above_200dma")
+        above_txt = f"{above:.0f}%" if above is not None else "n/a"
+        parts.append(
+            f"daily asof {daily.get('asof', 'n/a')}: AD "
+            f"{daily.get('ad_line', 0.0):+.0f} "
+            f"(adv {daily.get('advances', 0)}/dec {daily.get('declines', 0)}) | "
+            f"McClellan {daily.get('mcclellan_osc', 0.0):+.1f} | "
+            f"NH/NL {nh_txt} | >200dma {above_txt}")
+    if not parts:
+        return f"[CONSTITUENTS-DETAIL] {snap['index']} | no extra detail"
+    return f"[CONSTITUENTS-DETAIL] {snap['index']} | " + " | ".join(parts)
 
 
 def fetch_constituent_impacts(kite,
@@ -233,8 +541,15 @@ def fetch_constituent_impacts(kite,
         return []
     snaps: list[dict] = []
     for idx, weights in weights_by_index.items():
-        snap = compute_index_impact(idx, changes, weights=weights, top=top)
+        industries = load_industries(idx, meta_dir=weights_dir)
+        snap = compute_index_impact(idx, changes, weights=weights, top=top,
+                                    industries=industries)
         if snap is not None:
+            try:
+                snap["daily_regime"] = compute_daily_regime(idx, weights)
+            except Exception as exc:
+                logging.debug("Daily regime unavailable for %s: %s", idx, exc)
+                snap["daily_regime"] = None
             snaps.append(snap)
     return snaps
 
@@ -317,6 +632,7 @@ def main() -> None:
         raise SystemExit("No constituent impact snapshots available.")
     for snap in snaps:
         print(format_constituent_impact(snap))
+        print(format_constituent_detail(snap))
 
 
 if __name__ == "__main__":
