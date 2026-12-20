@@ -417,7 +417,106 @@ is written: the single TRADED/ABORTED row carries filter_would_block=True so
 the filter can be evaluated offline without duplicate signal rows.
 
 
-12. TOKEN REFRESH AND DAILY STARTUP
+12. 1-YEAR BACKTEST OF EXPE SOFT FEATURES (run 2026-12-20)
+--------------------------------------------------------------------------------
+Purpose:
+  * Test whether the log-only features added to expE show predictive value
+    over the trailing year before promoting any of them to a hard filter.
+
+Command and data:
+  python backtest_soft_1y.py --index both
+  * Window: 2025-12-18 .. 2026-12-18 (1 year).
+  * Signals/simulation reuse backtest_breadth_2y.py defaults: 60x leverage,
+    -10% stop, +30% target, +20% scale at 0.5, entry window 09:30-15:15,
+    15:25 square-off.
+  * Data: cached 1-hour index and constituent closes in .cache/breadth_2y,
+    cached daily constituent closes, complete cached FF weights and Industry
+    metadata in .cache/constituents, and yfinance daily global closes +
+    India VIX cached in .cache/soft_1y/global_daily.csv.
+  * Alignment: hourly soft features are taken from the same hourly bar
+    timestamp as the signal (same-row close); daily A-D/McClellan/NH-NL/
+    200DMA use strictly the prior completed session; global main/Asia moves
+    use strictly the prior completed global session. No same-day lookahead.
+  * Baseline outcomes reproduce the cached 2-year signal files exactly over
+    the 1-year slice (NIFTY 122, BANKNIFTY 130; max |delta R| = 0.0). Every
+    signal matched an exact hourly constituent row; only days_to_expiry is
+    blank on 3 late-December rows where the next expiry is outside the cache.
+
+Baseline (proxy option P&L, not a tradable premium curve):
+  Index        n    WR      AvgR     TotalR   PF
+  NIFTY      122  31.1%   -0.043    -5.20   0.90
+  BANKNIFTY  130  26.9%   -0.193   -25.14   0.61
+  POOLED     252  29.0%   -0.120   -30.34   0.73
+
+Findings (Spearman rank correlation with trade R, 5000-permutation
+two-sided p-values; pooled n=252 unless noted):
+  * Side-aligned breadth/FF/global features are weak and not significant:
+      breadth_aligned_pct          rho +0.064  p=0.311
+      ff_breadth_aligned_pct       rho +0.038  p=0.543
+      breadth_ex_top5_aligned_pct  rho +0.066  p=0.301
+      breadth_ma3_aligned_pct      rho +0.066  p=0.287
+      ff_move_aligned_pct          rho +0.053  p=0.400
+      global_main_aligned          rho +0.042  p=0.511
+      global_asia_aligned          rho -0.046  p=0.469
+      india_vix_close              rho -0.055  p=0.386
+  * Raw (not side-aligned) breadth correlations are negative (e.g.
+    ff_breadth_pct rho -0.226, p=0.0008) because index direction and trade
+    side are entangled; they are not a standalone signal.
+  * Daily regime features were inconsistent: ad_slope_aligned rho -0.127
+    (p=0.039) and nh_nl_aligned rho -0.126 (p=0.048), but their bucket and
+    filter effects were small and mixed across indices.
+
+Candidate hard-filter simulation (POOLED; blocking the stated condition):
+  Filter                                  Blocked  Kept   KeptTotalR  DeltaR  KeptAvgR  KeptWR  KeptPF  p(perm)
+  expE_default_combined (63/252 blocked)       63   189       -10.09  +20.24    -0.053   32.3%    0.87    0.082
+  smoothed_MA3_aligned < 50                   44   208       -13.08  +17.26    -0.063   31.2%    0.85    0.061
+  ex_top5_breadth_aligned < 50                40   212       -15.35  +14.99    -0.072   31.1%    0.83    0.095
+  FF_move aligned < 0                         26   226       -16.30  +14.03    -0.072   30.5%    0.83    0.031
+  FF_breadth_aligned < 50                     35   217       -16.68  +13.66    -0.077   30.4%    0.83    0.102
+  sector_breadth_aligned < 50                 26   226       -17.95  +12.39    -0.079   30.1%    0.82    0.066
+  %>200DMA aligned < 50                      107   145       -18.09  +12.25    -0.125   30.3%    0.73    0.940
+  India VIX > 75th percentile                 63   189       -23.26   +7.08    -0.123   30.2%    0.72    0.944
+  enforce monthly expiry-day block            13   239       -38.49   -8.15    -0.161   27.2%    0.66    0.009
+  enforce weekly expiry-day block             48   204       -40.58  -10.24    -0.199   26.5%    0.59    0.014
+  * The existing expE combined soft filter reduces pooled losses by +20.24R
+    and lifts PF from 0.73 to 0.87, but kept AvgR is still negative (-0.053)
+    and the result is not statistically strong (p=0.082). Per-index winners
+    differ (e.g. %>200DMA best on NIFTY +10.35R, smoothed MA3 / combined best
+    on BANKNIFTY), consistent with small-sample/multiple-testing noise.
+  * Expiry-day signals were unusually profitable in this sample (monthly:
+    13 signals, WR 61.5%, avg +0.627R; weekly: 48 signals, WR 39.6%, avg
+    +0.213R), so blocking expiry days hurts. This is a small,
+    weekday-confounded sample and is not promoted.
+
+Unavailable / proxy limitations:
+  * Historical FII/DII daily flows and option-chain OI/PCR/GEX are not in
+    local caches and cannot be reconstructed from Kite/yfinance history;
+    they are reported as N/A rather than fabricated. India VIX is used only
+    as a volatility proxy for the P7 bucket.
+  * 1-hour bars (live bot uses 15-minute candles); static current
+    constituents and FF weights (survivorship bias); no historical option
+    premiums. Results are a relational proxy, not tradable P&L.
+  * sector_breadth_pct and sector_dispersion are derived in the backtest
+    from sector FF contributions. Live expE logs sector impacts/top
+    sectors, not these two derived columns. BANKNIFTY has one cached sector,
+    so its sector_dispersion is 0.
+
+Decision:
+  * Keep all 10 practices soft/log-only. Do NOT promote any global-index or
+    constituent rule to hard. expE default stays entry_filter_mode="soft".
+  * Continue live paper logging to collect real FII/DII flows, option OI/PCR/
+    GEX, 15-minute breadth/MA history and more expiry/rebalance observations
+    before reconsidering.
+
+Artifacts (CSV/log files are generated and gitignored):
+  * backtest_soft_1y.py
+  * backtest_soft_1y_signals.csv   (252 signal rows with all soft features)
+  * backtest_soft_1y_summary.csv   (baselines, correlations + p-values, buckets)
+  * backtest_soft_1y_filters.csv   (candidate hard-filter simulations)
+  * backtest_soft_1y.log           (full console output)
+
+
+13. TOKEN REFRESH AND DAILY STARTUP
 --------------------------------------------------------------------------------
   * Kite access tokens expire daily.
   * Run ./daily_start.sh before market open to refresh the token and
@@ -432,7 +531,7 @@ the filter can be evaluated offline without duplicate signal rows.
     expD and expE, and writes their service/timer units.
 
 
-13. SAFETY AND SCOPE
+14. SAFETY AND SCOPE
 --------------------------------------------------------------------------------
   * Paper trading only. The bot never submits real broker orders.
   * A paper "LIVE" status means simulated accounting is active, not a
