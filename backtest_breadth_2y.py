@@ -289,8 +289,12 @@ def simulate_trade(df, sig, end_idx, leverage, sl_pct, target_pct, scale_pct, sc
 
     r1 = exit_move / (sl_pct * 100)
     if scaled:
+        # Live net_r divides total P&L (q1 + the 0.5x scaled add) by the
+        # q1-only planned_risk, so the add's R adds to the first lot's R
+        # rather than replacing it. Averaging by lot weight here understated
+        # every scaled winner (e.g. 4.375R booked as 2.69R).
         r2 = (exit_move - scale_pct * 100) / (sl_pct * 100)
-        r_multiple = (1 - scale_ratio) * r1 + scale_ratio * r2
+        r_multiple = r1 + scale_ratio * r2
     else:
         r_multiple = r1
     return dict(r=r_multiple, exit=exit_reason, scaled=scaled,

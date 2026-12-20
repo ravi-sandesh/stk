@@ -16,7 +16,11 @@
 #          the live Kite quote session, log-only). Uses the third Kite
 #          WebSocket (limit 3).
 #   expE = standalone expD clone in live_kite_api_paper_trading_expE.py,
-#          taking expB's 09:01 slot alongside expC and expD.
+#          taking expB's 09:01 slot alongside expC and expD. Runs the
+#          --late-entry-ab-test A/B test (per-day BLOCK/NO_BLOCK on the 14:00
+#          late-entry block, logged in late_entry_ab_arm) so the block can be
+#          re-tested live: the 1-year backtest showed it removes 32 signals
+#          worth +16.23R (P(block hurts)=0.92, not significant).
 #
 # All arms share the post-scale ratchet (--trail-giveback 0.30): after the
 # +20% add, the stop trails 30% of the peak gain instead of holding a fixed
@@ -124,7 +128,7 @@ case "$MODE" in
     on)
         write_unit expC "$BASE/live_paper_trade_log_expC.csv" "$BASE/live_paper_trader_expC.log" 0.6 0.10 0.30
         write_unit expD "$BASE/live_paper_trade_log_expD.csv" "$BASE/live_paper_trader_expD.log" 1.0 0.08 0.30 "--adx-heavy 45 --shadow-tracking --global-index-trend --constituent-impact --volume-confirm-mult 1.0 --volume-lookback 20 --mc-reentry-exit --mc-confirm-samples 2 --stagnation-stop --stagnation-minutes 45 --stagnation-mult-r 1.0"
-        write_unit expE "$BASE/live_paper_trade_log_expE.csv" "$BASE/live_paper_trader_expE.log" 1.0 0.08 0.30 "--adx-heavy 45 --shadow-tracking --global-index-trend --constituent-impact --volume-confirm-mult 1.0 --volume-lookback 20 --mc-reentry-exit --mc-confirm-samples 2 --stagnation-stop --stagnation-minutes 45 --stagnation-mult-r 1.0" "$BOT_E"
+        write_unit expE "$BASE/live_paper_trade_log_expE.csv" "$BASE/live_paper_trader_expE.log" 1.0 0.08 0.30 "--adx-heavy 45 --shadow-tracking --global-index-trend --constituent-impact --volume-confirm-mult 1.0 --volume-lookback 20 --mc-reentry-exit --mc-confirm-samples 2 --stagnation-stop --stagnation-minutes 45 --stagnation-mult-r 1.0 --late-entry-ab-test" "$BOT_E"
         write_timer expE 09:01:00
         # expC starts 60s after expE and expD 60s after expC: Kite's
         # historical_data limit is 3 req/s PER API KEY, and all bots fetch

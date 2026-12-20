@@ -426,9 +426,9 @@ Purpose:
 Command and data:
   python backtest_soft_1y.py --index both
   * Window: 2025-12-18 .. 2026-12-18 (1 year).
-  * Signals/simulation reuse backtest_breadth_2y.py defaults: 60x leverage,
-    -10% stop, +30% target, +20% scale at 0.5, entry window 09:30-15:15,
-    15:25 square-off.
+  * Simulation: 60x leverage, -8% stop (live expD/expE; the shared
+    backtest_breadth_2y default is still the older -10%), +30% target, +20%
+    scale at 0.5, entry window 09:30-15:15, 15:25 square-off.
   * Data: cached 1-hour index and constituent closes in .cache/breadth_2y,
     cached daily constituent closes, complete cached FF weights and Industry
     metadata in .cache/constituents, and yfinance daily global closes +
@@ -438,55 +438,88 @@ Command and data:
     200DMA use strictly the prior completed session; global main/Asia moves
     use strictly the prior completed global session. No same-day lookahead.
   * Baseline outcomes reproduce the cached 2-year signal files exactly over
-    the 1-year slice (NIFTY 122, BANKNIFTY 130; max |delta R| = 0.0). Every
-    signal matched an exact hourly constituent row; only days_to_expiry is
-    blank on 3 late-December rows where the next expiry is outside the cache.
+    the 1-year slice (NIFTY 122, BANKNIFTY 130). Every signal matched an
+    exact hourly constituent row; only days_to_expiry is blank on 3
+    late-December rows where the next expiry is outside the cache.
+  * 36 of the 252 signals close on the 15:15 bar, which the live bot refuses
+    to enter (trade_end 15:15). They carry R=0 and only dilute the stats;
+    excluding them leaves 216 tradable signals.
 
-Baseline (proxy option P&L, not a tradable premium curve):
+Accounting correction (2026-12-20):
+  * simulate_trade() blended a scaled trade as
+        (1 - ratio) * R1 + ratio * R2
+    treating R as a per-lot average. Live expE books
+        net_r = net_pnl / planned_risk(q1)
+    i.e. R1 + ratio * R2. The old blend understated every scaled winner by
+    0.5 * R1 (a +30% target on a 0.5x add is 4.375R, booked as 2.69R).
+  * Corrected, the same 252 signals at the old -10% stop total +9.96R, not
+    -30.34R. The earlier "expE loses money" headline was mostly this bug.
+
+Baseline (proxy option P&L, not a tradable premium curve; corrected):
   Index        n    WR      AvgR     TotalR   PF
-  NIFTY      122  31.1%   -0.043    -5.20   0.90
-  BANKNIFTY  130  26.9%   -0.193   -25.14   0.61
-  POOLED     252  29.0%   -0.120   -30.34   0.73
+  NIFTY      122  36.1%   +0.252   +30.74   1.60
+  BANKNIFTY  130  34.6%   +0.000    +0.03   1.00
+  POOLED     252  35.3%   +0.122   +30.77   1.25
+  POOLED*    216  41.2%   +0.142   +30.77   1.25   (*15:15 rows removed)
+
+Live-realistic exits (separate proxy that also models the live +20% arm,
+the 30%-of-peak trail and the 14:00 late-entry block; 184 signals):
+  POOLED    +102.28R  WR 35.9%  AvgR +0.556  PF 1.87
+  NIFTY      +45.95R (91)      BANKNIFTY  +56.33R (93)
+  * The trail/ratchet, not the scale add, carries the gain: arm-only
+    +93.45R, arm+add +102.28R, fixed +10% lock with no trail +77.66R,
+    no arm/scale +55.79R. The 0.5x add is worth only ~+8.8R.
+  * Raising the target (40%/50%) looks strongly better here, but only
+    because the proxy maps premium % = index % x 60 linearly. Without
+    historical option premiums that is not a tradable result.
 
 Findings (Spearman rank correlation with trade R, 5000-permutation
 two-sided p-values; pooled n=252 unless noted):
-  * Side-aligned breadth/FF/global features are weak and not significant:
-      breadth_aligned_pct          rho +0.064  p=0.311
-      ff_breadth_aligned_pct       rho +0.038  p=0.543
-      breadth_ex_top5_aligned_pct  rho +0.066  p=0.301
-      breadth_ma3_aligned_pct      rho +0.066  p=0.287
-      ff_move_aligned_pct          rho +0.053  p=0.400
-      global_main_aligned          rho +0.042  p=0.511
-      global_asia_aligned          rho -0.046  p=0.469
-      india_vix_close              rho -0.055  p=0.386
+  * Side-aligned breadth/FF/global features are weak and not significant
+    (corrected R, pooled n=252):
+      breadth_aligned_pct          rho +0.073  p=0.256
+      ff_breadth_aligned_pct       rho +0.049  p=0.418
+      breadth_ex_top5_aligned_pct  rho +0.074  p=0.235
+      breadth_ma3_aligned_pct      rho +0.064  p=0.297
+      ff_move_aligned_pct          rho +0.069  p=0.272
+      sector_breadth_aligned_pct   rho +0.035  p=0.570
+      global_main_aligned          rho +0.031  p=0.616
+      global_asia_aligned          rho -0.051  p=0.418
+      india_vix_close              rho -0.049  p=0.439
   * Raw (not side-aligned) breadth correlations are negative (e.g.
-    ff_breadth_pct rho -0.226, p=0.0008) because index direction and trade
+    ff_breadth_pct rho -0.218, p=0.001) because index direction and trade
     side are entangled; they are not a standalone signal.
-  * Daily regime features were inconsistent: ad_slope_aligned rho -0.127
-    (p=0.039) and nh_nl_aligned rho -0.126 (p=0.048), but their bucket and
+  * Daily regime features were inconsistent: ad_slope_aligned rho -0.117
+    (p=0.065) and nh_nl_aligned rho -0.107 (p=0.092), but their bucket and
     filter effects were small and mixed across indices.
 
-Candidate hard-filter simulation (POOLED; blocking the stated condition):
+Candidate hard-filter simulation (POOLED; blocking the stated condition;
+corrected R, -8% stop, no trail in this model):
   Filter                                  Blocked  Kept   KeptTotalR  DeltaR  KeptAvgR  KeptWR  KeptPF  p(perm)
-  expE_default_combined (63/252 blocked)       63   189       -10.09  +20.24    -0.053   32.3%    0.87    0.082
-  smoothed_MA3_aligned < 50                   44   208       -13.08  +17.26    -0.063   31.2%    0.85    0.061
-  ex_top5_breadth_aligned < 50                40   212       -15.35  +14.99    -0.072   31.1%    0.83    0.095
-  FF_move aligned < 0                         26   226       -16.30  +14.03    -0.072   30.5%    0.83    0.031
-  FF_breadth_aligned < 50                     35   217       -16.68  +13.66    -0.077   30.4%    0.83    0.102
-  sector_breadth_aligned < 50                 26   226       -17.95  +12.39    -0.079   30.1%    0.82    0.066
-  %>200DMA aligned < 50                      107   145       -18.09  +12.25    -0.125   30.3%    0.73    0.940
-  India VIX > 75th percentile                 63   189       -23.26   +7.08    -0.123   30.2%    0.72    0.944
-  enforce monthly expiry-day block            13   239       -38.49   -8.15    -0.161   27.2%    0.66    0.009
-  enforce weekly expiry-day block             48   204       -40.58  -10.24    -0.199   26.5%    0.59    0.014
-  * The existing expE combined soft filter reduces pooled losses by +20.24R
-    and lifts PF from 0.73 to 0.87, but kept AvgR is still negative (-0.053)
-    and the result is not statistically strong (p=0.082). Per-index winners
-    differ (e.g. %>200DMA best on NIFTY +10.35R, smoothed MA3 / combined best
-    on BANKNIFTY), consistent with small-sample/multiple-testing noise.
+  FF_move aligned < 0                         26   226      +46.39  +15.62    +0.205   37.2%    1.45    0.014
+  smoothed_MA3_aligned < 50                   44   208      +44.77  +14.00    +0.215   37.5%    1.47    0.044
+  FF_breadth_aligned < 50                     35   217      +43.35  +12.57    +0.200   36.4%    1.44    0.048
+  rest (ex-top5) impact aligned < 0           38   214      +43.32  +12.55    +0.202   37.4%    1.44    0.059
+  sector_breadth_aligned < 50                 26   226      +43.12  +12.35    +0.191   36.7%    1.42    0.040
+  ex_top5_breadth_aligned < 50                40   212      +42.99  +12.22    +0.203   36.8%    1.44    0.063
+  expE_default_combined (63/252 blocked)      63   189      +40.21   +9.44    +0.213   37.0%    1.48    0.119
+  %>200DMA aligned < 50                      107   145      +18.08  -12.69    +0.125   37.2%    1.27    0.977
+  India VIX > 75th percentile                 63   189      +20.03  -10.74    +0.106   37.0%    1.23    0.791
+  enforce monthly expiry-day block            13   239      +18.20  -12.57    +0.076   33.9%    1.15    0.045
+  enforce weekly expiry-day block             48   204       +5.51  -25.27    +0.027   33.3%    1.05    0.052
+  * The existing expE combined soft filter is now worth only +9.44R
+    (p=0.119), and under the live trail/arm model it COSTS about -14R
+    (paired bootstrap P(delta<0)=0.93). Its earlier +20.24R was an artifact
+    of the scale-accounting bug. Do not promote it.
+  * The individual breadth filters (FF_move, MA3, FF_breadth, sector,
+    ex-top5) look significant at p=0.014-0.063, but every one of them
+    flips to a loss under the live trail model. Their delta is entirely
+    exit-model dependent, i.e. not a robust edge. Treat as noise from
+    ~250 trades and ~20 tested filters.
   * Expiry-day signals were unusually profitable in this sample (monthly:
-    13 signals, WR 61.5%, avg +0.627R; weekly: 48 signals, WR 39.6%, avg
-    +0.213R), so blocking expiry days hurts. This is a small,
-    weekday-confounded sample and is not promoted.
+    13 signals, WR 61.5%, avg +0.967R; weekly: 48 signals, WR 43.8%, avg
+    +0.526R), so blocking expiry days hurts (-12.6R monthly, -25.3R weekly).
+    This is a small, weekday-confounded sample and is not promoted.
 
 Unavailable / proxy limitations:
   * Historical FII/DII daily flows and option-chain OI/PCR/GEX are not in
@@ -504,9 +537,29 @@ Unavailable / proxy limitations:
 Decision:
   * Keep all 10 practices soft/log-only. Do NOT promote any global-index or
     constituent rule to hard. expE default stays entry_filter_mode="soft".
+  * The combined expE filter is a profit drag under the live exit model, not
+    a loss reducer. Keep logging it; do not hard-block on it.
   * Continue live paper logging to collect real FII/DII flows, option OI/PCR/
     GEX, 15-minute breadth/MA history and more expiry/rebalance observations
     before reconsidering.
+
+Hard-rule evidence (same 1-year signal set, corrected R):
+  * Keep -8% stop, 60x, +30% target, +20% arm with the 30% peak trail.
+    The trail is the single largest contributor (+46.5R over no arm/scale);
+    the 0.5x add adds only ~+8.8R.
+  * The 14:00 late-entry block removes 32 signals worth +16.23R
+    (P(block hurts)=0.92, 95% CI -41.0..+6.1). Not significant, but a
+    candidate to relax to 14:45 and A/B live. Theta/gamma into the close is
+    not modelled, so do not change it on this evidence alone.
+  * Do NOT tune stop/target/leverage on this proxy. It prices options as
+    index move x 60 with no delta/gamma/IV, so wider targets and tighter
+    stops always look better. Wait for historical option premiums.
+  * Long side was flat (+1.5R over 85) and short side carried the year
+    (+100.8R over 99). This is regime, not edge: do not go short-only, but
+    log side P&L as a soft monitor.
+  * The proxy omits live stagnation-stop, mother-candle re-entry and
+    friction (~0.03R/trade). Add friction to the proxy next; the live exits
+    need a few hundred trades before they can be judged.
 
 Artifacts (CSV/log files are generated and gitignored):
   * backtest_soft_1y.py

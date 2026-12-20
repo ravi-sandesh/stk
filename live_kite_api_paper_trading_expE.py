@@ -518,6 +518,14 @@ class StrategyConfig:
     # beat half-sizing (+11.35R / -6.84R). Live agreed (5 trades, -Rs.10,102).
     # None = off (--no-late-entry-block / KITE_LATE_ENTRY_BLOCK=0).
     late_entry_block_from: Optional[dtime] = dtime(14, 0)
+    # A/B test for the late-entry block: when True, each trading day is
+    # deterministically (by date hash) assigned to BLOCK or NO_BLOCK, and the
+    # arm is logged in late_entry_ab_arm so the two arms can be compared
+    # trade-by-trade in signals.csv. Use this to re-test the 14:00 block,
+    # which the 1-year backtest showed removing 32 signals worth +16.23R
+    # (P(block hurts)=0.92, not significant). Day-level assignment avoids
+    # within-day contamination.
+    late_entry_ab_test: bool = False
     # Shadow early-exit tracking (log-only, never modifies live exits).
     # Replays every open-trade tick through four hypothetical exits
     # (MC re-entry on tick / on 1-minute close, -6% SL, 30-min underwater
@@ -2411,16 +2419,35 @@ class LivePaperTrader:
 
             late_from = self.cfg.late_entry_block_from
             if late_from is not None and close_time >= late_from:
-                logging.info("[SKIP] %s %s %s signal at %s ignored: closes at/after "
-                             "%s (late-session block; truncated upside to the "
-                             "%s square-off).",
-                             index, signal, opt_type,
-                             close_time.strftime("%H:%M"),
-                             late_from.strftime("%H:%M"),
-                             self.cfg.square_off.strftime("%H:%M"))
-                self._append_signal_row("SKIPPED", skip_reason="late_entry",
-                                        **sig_base)
-                return
+                ab_arm = "BLOCK"
+                if self.cfg.late_entry_ab_test:
+                    # Deterministic per-day assignment: hash the date so all
+                    # signals on a given day share the same arm.
+                    day_str = close_time.date().isoformat()
+                    ab_arm = ("BLOCK"
+                              if int(hashlib.md5(day_str.encode()).hexdigest(),
+                                     16) % 2 == 0
+                              else "NO_BLOCK")
+                sig_base["late_entry_ab_arm"] = ab_arm
+                if ab_arm == "NO_BLOCK":
+                    # Allow the late entry: fall through to the normal entry
+                    # path. The arm is recorded on the eventual TRADED or
+                    # ABORTED row.
+                    logging.info(
+                        "[A/B] %s %s %s signal at %s: late-entry arm = "
+                        "NO_BLOCK, entry allowed.",
+                        index, signal, opt_type,
+                        close_time.strftime("%H:%M"))
+                else:
+                    logging.info(
+                        "[SKIP] %s %s %s signal at %s ignored: closes at/after "
+                        "%s (late-session block; A/B arm = BLOCK).",
+                        index, signal, opt_type,
+                        close_time.strftime("%H:%M"),
+                        late_from.strftime("%H:%M"))
+                    self._append_signal_row("SKIPPED", skip_reason="late_entry",
+                                            **sig_base)
+                    return
 
             pos = self.positions[index]
             if pos is not None:
@@ -6172,6 +6199,10 @@ def main() -> int:
                              "(default: blocked - the last hour measured -5.26R "
                              "under expB exits / -22.63R under expC exits on the "
                              "chain; KITE_LATE_ENTRY_BLOCK=0 disables too)")
+    parser.add_argument("--late-entry-ab-test", action="store_true",
+                        help="A/B test the late-entry block: each trading day is "
+                             "deterministically assigned to BLOCK or NO_BLOCK and "
+                             "logged in late_entry_ab_arm (KITE_LATE_ENTRY_AB_TEST)")
     parser.add_argument("--shadow-tracking", action="store_true",
                         help="log-only shadow early-exit tracking on open "
                              "positions: every tick is replayed through "
@@ -6323,6 +6354,8 @@ def main() -> int:
                 else _env_float("KITE_ADX_CALM", 25.0))
     late_entry_block = (not args.no_late_entry_block
                         and _env_flag("KITE_LATE_ENTRY_BLOCK", True))
+    late_entry_ab_test = (args.late_entry_ab_test
+                          or _env_flag("KITE_LATE_ENTRY_AB_TEST", False))
     shadow_tracking = bool(args.shadow_tracking
                            or _env_flag("KITE_SHADOW_TRACKING", True))
     shadow_atr_k = (args.shadow_atr_k if args.shadow_atr_k is not None
@@ -6512,6 +6545,8 @@ def main() -> int:
                f"{cfg.adx_calm:.0f}")
     late_txt = (f"no entries closing >= {cfg.late_entry_block_from:%H:%M}"
                 if cfg.late_entry_block_from is not None else "late entries allowed")
+    if cfg.late_entry_ab_test:
+        late_txt += " | A/B test ON (per-day BLOCK/NO_BLOCK)"
     shadow_txt = ("shadow tracking ON (log-only, no exit changes)"
                   if cfg.shadow_tracking else "shadow tracking off")
     if cfg.shadow_tracking:

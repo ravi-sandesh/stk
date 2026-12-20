@@ -52,7 +52,6 @@ from backtest_breadth_2y import (
     LEVERAGE,
     SCALE_PCT,
     SCALE_RATIO,
-    SL_PCT,
     TARGET_PCT,
     compute_indicators,
     generate_signals,
@@ -68,6 +67,11 @@ except Exception:  # pragma: no cover
     YFINANCE_AVAILABLE = False
 
 BASE_DIR = Path(__file__).resolve().parent
+
+# expD/expE trade an 8% premium stop (live Config.sl_pct); the shared
+# backtest_breadth_2y default is still the older 10%, so pin the live value
+# here instead of inheriting it.
+EXP_E_SL_PCT = 0.08
 CACHE_DIR = BASE_DIR / ".cache" / "breadth_2y"
 META_DIR = BASE_DIR / ".cache" / "constituents"
 SOFT_CACHE_DIR = BASE_DIR / ".cache" / "soft_1y"
@@ -1124,7 +1128,7 @@ def main() -> None:
     ap.add_argument("--start", default=DEFAULT_START)
     ap.add_argument("--end", default=DEFAULT_END)
     ap.add_argument("--leverage", type=float, default=LEVERAGE)
-    ap.add_argument("--stop", type=float, default=SL_PCT)
+    ap.add_argument("--stop", type=float, default=EXP_E_SL_PCT)
     ap.add_argument("--target", type=float, default=TARGET_PCT)
     ap.add_argument("--scale", type=float, default=SCALE_PCT)
     ap.add_argument("--scale-ratio", type=float, default=SCALE_RATIO)
