@@ -457,6 +457,118 @@ def compute_index_impact(index: str, changes: pd.DataFrame,
     }
 
 
+def compute_constituent_breakouts(
+    symbols: Iterable[str],
+    hourly_cache_dir: Path = Path(".cache") / "breadth_2y",
+) -> dict[str, dict]:
+    """Mother-candle breakout status per constituent (log-only, soft).
+
+    For each symbol, loads the latest cached hourly bar and computes:
+      * body_ratio  - candle body / average of prior 8-bar bodies
+      * mc_breakout - whether close is outside the mother-candle range
+                      (above MC high for LONG, below MC low for SHORT)
+      * direction   - "LONG" if close > MC high, "SHORT" if close < MC low,
+                      else "flat"
+
+    Fail-open: missing cache files or unparseable bars return empty dicts
+    for that symbol. Never raises to the caller.
+    """
+    out: dict[str, dict] = {}
+    for sym in sorted({str(s).strip() for s in symbols if str(s).strip()}):
+        path = hourly_cache_dir / f"cons_{sym}.csv"
+        # Try to find the cache file for this symbol (hash-suffixed names
+        # are also used; fall back to scanning the directory).
+        if not path.exists():
+            alt = _find_constituent_cache(sym, hourly_cache_dir)
+            if alt is None:
+                out[sym] = {"body_ratio": None, "mc_breakout": False,
+                            "direction": "flat", "error": "no_cache"}
+                continue
+            path = alt
+        try:
+            df = pd.read_csv(path)
+            if df.empty or len(df) < 9:
+                out[sym] = {"body_ratio": None, "mc_breakout": False,
+                            "direction": "flat", "error": "insufficient_bars"}
+                continue
+            df = df.sort_values("ts")
+            latest = df.iloc[-1]
+            prior8 = df.iloc[-9:-1]
+            body = abs(float(latest["Close"]) - float(latest["Open"]))
+            avg8 = prior8.apply(
+                lambda r: abs(float(r["Close"]) - float(r["Open"])), axis=1
+            ).mean()
+            body_ratio = body / avg8 if avg8 > 0 else None
+
+            # Mother candle = the bar that set the recent range. Use the
+            # most recent bar whose body exceeds avg8 as the MC reference;
+            # fall back to the latest bar itself.
+            mc = prior8[prior8.apply(
+                lambda r: abs(float(r["Close"]) - float(r["Open"])) > avg8,
+                axis=1
+            )]
+            if not mc.empty:
+                mc_row = mc.iloc[-1]
+                mc_high = float(mc_row["High"])
+                mc_low = float(mc_row["Low"])
+            else:
+                mc_high = float(latest["High"])
+                mc_low = float(latest["Low"])
+
+            close = float(latest["Close"])
+            mc_breakout = False
+            direction = "flat"
+            if body_ratio is not None and body_ratio >= 1.0:
+                if close > mc_high:
+                    mc_breakout = True
+                    direction = "LONG"
+                elif close < mc_low:
+                    mc_breakout = True
+                    direction = "SHORT"
+
+            out[sym] = {
+                "body_ratio": round(body_ratio, 3) if body_ratio else None,
+                "mc_breakout": mc_breakout,
+                "direction": direction,
+                "close": round(close, 2),
+                "mc_high": round(mc_high, 2),
+                "mc_low": round(mc_low, 2),
+                "error": None,
+            }
+        except Exception as exc:
+            out[sym] = {"body_ratio": None, "mc_breakout": False,
+                        "direction": "flat", "error": str(exc)}
+    return out
+
+
+def _find_constituent_cache(sym: str, cache_dir: Path) -> Optional[Path]:
+    """Locate a per-constituent hourly cache file by symbol name.
+
+    Files are named like cons_<hash>.csv with a symbol column; scan for the
+    first file whose any row contains the symbol. Returns None if not found.
+    """
+    try:
+        directory = Path(cache_dir)
+        if not directory.exists():
+            return None
+        for path in sorted(directory.glob("cons_*.csv")):
+            try:
+                header = pd.read_csv(path, nrows=0)
+                if "symbol" not in {str(c).strip().lower()
+                                    for c in header.columns}:
+                    continue
+                # Cheap check: read just the symbol column.
+                syms = pd.read_csv(path, usecols=["symbol"],
+                                   dtype=str)["symbol"].dropna()
+                if (syms.astype(str).str.strip() == sym).any():
+                    return path
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None
+
+
 def format_constituent_impact(snap: dict) -> str:
     """Format one index snapshot as a compact main-log line."""
     def legs(rows: list[dict]) -> str:

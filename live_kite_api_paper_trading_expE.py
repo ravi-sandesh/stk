@@ -112,8 +112,11 @@ import uuid
 from shadow_early_exit import ShadowEarlyExitTracker
 from constituent_impact import (fetch_constituent_impacts,
                                  format_constituent_impact,
-                                 format_constituent_detail)
-from soft_observability import (compute_option_positioning,
+                                 format_constituent_detail,
+                                 compute_constituent_breakouts)
+from soft_observability import (compute_gap_from_prev_close,
+                                compute_index_correlation,
+                                compute_option_positioning,
                                 expiry_calendar,
                                 fetch_fii_dii_flows,
                                 format_flows,
@@ -579,6 +582,13 @@ class StrategyConfig:
     # Seconds between constituent-impact re-fetches (default 900 = 15 min,
     # aligned with 15m candle closes).
     constituent_impact_interval_seconds: int = CONSTITUENT_IMPACT_LOG_INTERVAL_SECONDS
+    # Constituent breakout monitor (log-only, soft): for the top N
+    # free-float-weighted constituents of each index, check whether the
+    # latest hourly candle is a mother-candle breakout in the trade
+    # direction. Never gates entries/exits; logged in soft_alerts only.
+    constituent_breakout_monitor: bool = True
+    # Number of top FF-weighted constituents to check for breakouts.
+    constituent_breakout_top_n: int = 5
 
     # --- Entry filters using global-index signage and constituent
     # weightage (expE). Mode: "off" = skip entirely, "soft" = log skip
@@ -1212,6 +1222,9 @@ class LivePaperTrader:
         # keyed by index ("NIFTY"/"BANKNIFTY").
         self.constituent_impact_snapshots: dict[str, dict] = {}
         self._last_constituent_impact_fetch: Optional[datetime] = None
+        # Constituent mother-candle breakout status (log-only, soft),
+        # keyed by index -> {symbol: {body_ratio, mc_breakout, direction, ...}}.
+        self.constituent_breakouts: dict[str, dict[str, dict]] = {}
         # Soft observability state (log-only): breadth history per candle,
         # option positioning snapshot, FII/DII flows and calendar context.
         self.constituent_breadth_history: dict[str, deque] = {
@@ -1223,6 +1236,9 @@ class LivePaperTrader:
         self.soft_latest: dict[str, dict] = {i: {} for i in self.indices}
         self.option_positioning: dict[str, dict] = {}
         self._last_option_positioning_fetch: Optional[datetime] = None
+        # OI history for build-up type classification (log-only, soft),
+        # keyed by index -> {"call_oi": float, "put_oi": float, "spot": float, "ts": datetime}.
+        self.oi_history: dict[str, dict] = {}
         self.flow_snapshot: dict = {}
         self._last_flow_attempt_date: Optional[date] = None
         self._flows_inflight = False
@@ -1715,6 +1731,39 @@ class LivePaperTrader:
                 except Exception as exc:
                     logging.debug("Constituent detail log failed: %s", exc)
 
+        # Constituent breakout monitor (log-only, soft).
+        if self.cfg.constituent_breakout_monitor:
+            try:
+                for snap in snapshots:
+                    idx = snap["index"]
+                    # Top N FF-weighted constituents from this index snapshot.
+                    top_symbols = [r["symbol"] for r in snap.get("top_pos", [])
+                                   + snap.get("top_neg", [])][: self.cfg.constituent_breakout_top_n]
+                    if not top_symbols:
+                        # Fall back to the top FF-weighted symbols from weights.
+                        top_symbols = snap.get("top5_symbols", [])
+                    if not top_symbols:
+                        continue
+                    breakouts = compute_constituent_breakouts(top_symbols)
+                    self.constituent_breakouts[idx] = breakouts
+                    # Log a compact summary: symbols breaking out in either direction.
+                    active = [(s, d.get("direction"), d.get("body_ratio"))
+                              for s, d in breakouts.items()
+                              if d.get("mc_breakout")]
+                    if active:
+                        active_txt = ", ".join(
+                            f"{s} {d} (body {b}x)" for s, d, b in active
+                            if d and b is not None)
+                        logging.info(
+                            f"[CONST-BREAKOUT] {idx}: {active_txt}")
+                    else:
+                        logging.debug(
+                            f"[CONST-BREAKOUT] {idx}: no breakouts among "
+                            f"top {len(top_symbols)} constituents")
+            except Exception as exc:
+                logging.debug("Constituent breakout monitor failed: %s: %s",
+                              type(exc).__name__, exc)
+
     # ------------------------------------------------ soft observability
     def _fetch_option_positioning(self) -> None:
         """Best-effort PCR(OI) and gamma-exposure proxy via Kite (log-only).
@@ -1800,6 +1849,37 @@ class LivePaperTrader:
             if pos is None:
                 continue
             self.option_positioning[index] = pos
+            # OI build-up type (log-only, soft): compares current OI vs previous
+            # and spot change to classify market structure.
+            prev = self.oi_history.get(index)
+            spot = self.last_spot_price.get(index)
+            if prev is not None and spot is not None:
+                try:
+                    spot_change_pct = (float(spot) - float(prev["spot"])) / float(prev["spot"]) * 100.0
+                    total_oi_now = float(pos.get("call_oi", 0) or 0) + float(pos.get("put_oi", 0) or 0)
+                    total_oi_prev = float(prev.get("call_oi", 0) or 0) + float(prev.get("put_oi", 0) or 0)
+                    oi_change_pct = (total_oi_now - total_oi_prev) / total_oi_prev * 100.0 if total_oi_prev else 0.0
+                    if spot_change_pct > 0 and oi_change_pct > 0:
+                        buildup = "long_build_up"
+                    elif spot_change_pct > 0 and oi_change_pct < 0:
+                        buildup = "short_covering"
+                    elif spot_change_pct < 0 and oi_change_pct > 0:
+                        buildup = "short_build_up"
+                    elif spot_change_pct < 0 and oi_change_pct < 0:
+                        buildup = "long_unwinding"
+                    else:
+                        buildup = "neutral"
+                    pos["oi_buildup"] = buildup
+                    pos["oi_change_pct"] = round(oi_change_pct, 2)
+                    pos["spot_change_pct"] = round(spot_change_pct, 2)
+                except Exception:
+                    pass
+            self.oi_history[index] = {
+                "call_oi": pos.get("call_oi"),
+                "put_oi": pos.get("put_oi"),
+                "spot": float(spot) if spot is not None else None,
+                "ts": now.isoformat(),
+            }
             logging.info(format_option_positioning(index, pos))
 
     def _maybe_fetch_flows(self) -> None:
@@ -1967,6 +2047,16 @@ class LivePaperTrader:
                         f"{s['sector']} {s['impact_pp']:+.2f}pp" for s in pos)
                     out["sector_top_neg"] = ", ".join(
                         f"{s['sector']} {s['impact_pp']:+.2f}pp" for s in neg)
+                breakouts = self.constituent_breakouts.get(index, {}) or {}
+                long_syms = [s for s, d in breakouts.items()
+                             if d.get("direction") == "LONG"]
+                short_syms = [s for s, d in breakouts.items()
+                              if d.get("direction") == "SHORT"]
+                out["const_breakout_long_count"] = len(long_syms)
+                out["const_breakout_short_count"] = len(short_syms)
+                out["const_breakout_symbols"] = ", ".join(
+                    f"{s}:{d.get('direction')}"
+                    for s, d in breakouts.items() if d.get("mc_breakout"))
                 daily = snap.get("daily_regime") or {}
                 if daily:
                     out.update({
@@ -1990,7 +2080,12 @@ class LivePaperTrader:
                     "option_call_oi": pos.get("call_oi"),
                     "option_put_oi": pos.get("put_oi"),
                     "option_expiry": pos.get("expiry"),
+                    "oi_buildup": pos.get("oi_buildup"),
+                    "oi_change_pct": pos.get("oi_change_pct"),
+                    "spot_change_pct": pos.get("spot_change_pct"),
                 })
+                if pos.get("oi_buildup"):
+                    alerts.append(f"oi_buildup_{pos.get('oi_buildup')}")
             flow = self.flow_snapshot or {}
             if flow:
                 out.update({
@@ -2001,6 +2096,24 @@ class LivePaperTrader:
                 })
             cal = self._calendar_context(index)
             out.update(cal)
+            # Gap from previous close (log-only, soft).
+            gap = compute_gap_from_prev_close(index)
+            if gap:
+                out["gap_pct"] = gap.get("gap_pct")
+                out["gap_pts"] = gap.get("gap_pts")
+                out["gap_dir"] = gap.get("gap_dir")
+                abs_gap = abs(gap.get("gap_pct", 0.0) or 0.0)
+                if abs_gap >= 1.0:
+                    alerts.append(f"gap_{gap.get('gap_dir')}:{abs(gap.get('gap_pct', 0.0)):.1f}pct")
+            # Index correlation (log-only, soft).
+            other = "BANKNIFTY" if index.upper() == "NIFTY" else "NIFTY"
+            corr = compute_index_correlation(index, other)
+            if corr:
+                out["idx_corr"] = corr.get("corr")
+                out["idx_corr_regime"] = corr.get("regime")
+                abs_corr = abs(corr.get("corr", 0.0) or 0.0)
+                if abs_corr >= 0.7:
+                    alerts.append(f"idx_corr_{corr.get('regime')}:{corr.get('corr'):.2f}")
             alerts = list(latest.get("alerts") or [])
             if cal.get("is_expiry_day"):
                 alerts.append("expiry_day")
@@ -2008,6 +2121,10 @@ class LivePaperTrader:
                 alerts.append("monthly_expiry")
             if cal.get("rebalance_window"):
                 alerts.append(f"rebalance_{cal.get('rebalance_phase', 'window')}")
+            breakouts = self.constituent_breakouts.get(index, {}) or {}
+            for s, d in breakouts.items():
+                if d.get("mc_breakout"):
+                    alerts.append(f"const_breakout_{d.get('direction')}:{s}")
             out["soft_alerts"] = ",".join(dict.fromkeys(alerts))
         except Exception as exc:
             logging.debug("Soft signal fields failed for %s: %s", index, exc)
@@ -6100,6 +6217,14 @@ def main() -> int:
                              "top free-float-weighted impact contributors "
                              "(log-only, fail-open; default: on for expE; "
                              "KITE_CONSTITUENT_IMPACT)")
+    parser.add_argument("--constituent-breakout-monitor", action="store_true",
+                        help="log mother-candle breakout status for the top "
+                             "free-float-weighted constituents of each index "
+                             "(log-only, fail-open; default: on for expE; "
+                             "KITE_CONSTITUENT_BREAKOUT_MONITOR)")
+    parser.add_argument("--constituent-breakout-top-n", type=int, default=None,
+                        help="number of top FF-weighted constituents to check "
+                             "for breakouts (default: KITE_CONSTITUENT_BREAKOUT_TOP_N or 5)")
     parser.add_argument("--entry-filter-mode", type=str, default=None,
                         help="entry filter mode for global-index and "
                              "constituent filters: 'soft' logs skip reasons "
@@ -6295,6 +6420,11 @@ def main() -> int:
     constituent_impact_interval = _env_int(
         "KITE_CONSTITUENT_IMPACT_INTERVAL",
         CONSTITUENT_IMPACT_LOG_INTERVAL_SECONDS)
+    constituent_breakout_monitor = bool(args.constituent_breakout_monitor
+                                        or _env_flag("KITE_CONSTITUENT_BREAKOUT_MONITOR", True))
+    constituent_breakout_top_n = (args.constituent_breakout_top_n
+                                  if args.constituent_breakout_top_n is not None
+                                  else _env_int("KITE_CONSTITUENT_BREAKOUT_TOP_N", 5))
     entry_filter_mode = (args.entry_filter_mode
                          if args.entry_filter_mode is not None
                          else os.environ.get("KITE_ENTRY_FILTER_MODE", "soft"))
@@ -6496,6 +6626,8 @@ def main() -> int:
                          global_index_log_interval_seconds=global_index_interval,
                          constituent_impact=constituent_impact,
                          constituent_impact_interval_seconds=constituent_impact_interval,
+                         constituent_breakout_monitor=constituent_breakout_monitor,
+                         constituent_breakout_top_n=constituent_breakout_top_n,
                          entry_filter_mode=entry_filter_mode,
                          constituent_entry_breadth_pct=constituent_entry_breadth,
                          constituent_entry_ff_pct=constituent_entry_ff,

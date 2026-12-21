@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Iterable, Optional
 from zoneinfo import ZoneInfo
 
+import pandas as pd
+
 IST = ZoneInfo("Asia/Kolkata")
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_FLOW_CACHE = BASE_DIR / ".cache" / "flows" / "fii_dii.json"
@@ -444,4 +446,110 @@ def expiry_calendar(expiries: Iterable, today: Optional[date] = None) -> dict:
         "is_monthly_expiry": is_monthly,
         "days_to_monthly_expiry": ((next_monthly - today).days
                                    if next_monthly else None),
+    }
+
+
+def load_index_daily_closes(index: str,
+                            cache_dir: Path = Path(".cache") / "breadth_2y"
+                            ) -> Optional[pd.Series]:
+    """Load daily closes for an index from cached hourly data.
+
+    Reads the cached hourly index file (idx_NSEI_*.csv / idx_NSEBANK_*.csv),
+    resamples to daily closes (last close of each trading day), and returns
+    a date-indexed Series. Fail-open: returns None if cache missing or
+    unparseable.
+    """
+    ticker_map = {"NIFTY": "NSEI", "BANKNIFTY": "NSEBANK"}
+    ticker = ticker_map.get(index.upper())
+    if ticker is None:
+        return None
+    path = Path(cache_dir) / f"idx_{ticker}_*.csv"
+    matches = list(Path(cache_dir).glob(path.name))
+    if not matches:
+        return None
+    try:
+        df = pd.read_csv(matches[0], parse_dates=["Datetime"])
+        if df.empty or "Close" not in df.columns:
+            return None
+        df = df.set_index("Datetime").sort_index()
+        # Daily close = last close of each day
+        daily = df["Close"].resample("D").last().dropna()
+        return daily
+    except Exception:
+        return None
+
+
+def compute_gap_from_prev_close(index: str,
+                                cache_dir: Path = Path(".cache") / "breadth_2y"
+                                ) -> Optional[dict]:
+    """Compute today's gap from previous close (log-only, soft).
+
+    Returns a dict with:
+      * prev_close - previous trading day's close
+      * gap_pct - (today_close - prev_close) / prev_close * 100
+      * gap_pts - today_close - prev_close
+      * gap_dir - "up" / "down" / "flat"
+
+    Uses the latest cached hourly close as "today's close" (intraday proxy)
+    and the prior daily close as prev_close. Fail-open: returns None on
+    any error.
+    """
+    daily = load_index_daily_closes(index, cache_dir=cache_dir)
+    if daily is None or len(daily) < 2:
+        return None
+    prev_close = float(daily.iloc[-2])
+    today_close = float(daily.iloc[-1])
+    gap_pts = today_close - prev_close
+    gap_pct = (gap_pts / prev_close * 100.0) if prev_close else 0.0
+    gap_dir = ("up" if gap_pts > 0 else "down" if gap_pts < 0 else "flat")
+    return {
+        "prev_close": round(prev_close, 2),
+        "today_close": round(today_close, 2),
+        "gap_pts": round(gap_pts, 2),
+        "gap_pct": round(gap_pct, 2),
+        "gap_dir": gap_dir,
+    }
+
+
+def compute_index_correlation(idx1: str, idx2: str,
+                              window: int = 20,
+                              cache_dir: Path = Path(".cache") / "breadth_2y"
+                              ) -> Optional[dict]:
+    """Rolling correlation between two index daily returns (log-only, soft).
+
+    Loads daily closes for both indices from cached hourly data, computes
+    daily returns, and returns the rolling Pearson correlation over the
+    specified window (default 20 sessions). Used to gauge whether NIFTY and
+    BANKNIFTY are moving together or diverging. Fail-open: returns None on
+    any error or insufficient data.
+    """
+    d1 = load_index_daily_closes(idx1, cache_dir=cache_dir)
+    d2 = load_index_daily_closes(idx2, cache_dir=cache_dir)
+    if d1 is None or d2 is None:
+        return None
+    # Align on common dates
+    common = d1.index.intersection(d2.index)
+    if len(common) < window + 1:
+        return None
+    d1_aligned = d1.loc[common]
+    d2_aligned = d2.loc[common]
+    r1 = d1_aligned.pct_change().dropna()
+    r2 = r1.index.map(d2_aligned.pct_change().dropna())
+    r2 = pd.Series(r2, index=r1.index).dropna()
+    common_idx = r1.index.intersection(r2.index)
+    if len(common_idx) < window + 1:
+        return None
+    r1 = r1.loc[common_idx]
+    r2 = r2.loc[common_idx]
+    corr = r1.rolling(window=window).corr(r2).iloc[-1]
+    if pd.isna(corr):
+        return None
+    corr_val = float(corr)
+    regime = ("aligned" if corr_val > 0.5 else
+              "diverged" if corr_val < -0.5 else "neutral")
+    return {
+        "corr": round(corr_val, 3),
+        "window": window,
+        "regime": regime,
+        "n_obs": int(len(common_idx)),
     }
