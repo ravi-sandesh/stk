@@ -6499,6 +6499,7 @@ def main() -> int:
                          entry_filter_mode=entry_filter_mode,
                          constituent_entry_breadth_pct=constituent_entry_breadth,
                          constituent_entry_ff_pct=constituent_entry_ff,
+                         late_entry_ab_test=late_entry_ab_test,
                          soft_observability=soft_observability,
                          option_positioning_strikes=option_positioning_strikes,
                          daily_loss_limit=not args.no_daily_loss_limit,
