@@ -1295,6 +1295,16 @@ class LivePaperTrader:
         self._day_open_gap: dict[str, Optional[tuple]] = {
             i: None for i in self.indices
         }
+        # Previous session's close per index (from warm-up history),
+        # used for live gap computation. Populated in _warmup().
+        self._prev_close: dict[str, Optional[float]] = {
+            i: None for i in self.indices
+        }
+        # Today's open per index (from the first closed candle of the day),
+        # used for live gap computation. Populated on the first bar of the day.
+        self._today_open: dict[str, Optional[float]] = {
+            i: None for i in self.indices
+        }
         # Throttles for the premium-path sampler and the periodic daily refresh.
         self._path_last_sample: dict[str, Optional[datetime]] = {
             i: None for i in self.indices
@@ -2125,9 +2135,16 @@ class LivePaperTrader:
                 })
             cal = self._calendar_context(index)
             out.update(cal)
-            # Gap from previous close (log-only, soft).
+            # Gap from previous close (log-only, soft). Uses live today's
+            # open and previous close when available (captured during warm-up
+            # and first-candle-of-day), falling back to the cached daily
+            # closes for backtests.
             gap = compute_gap_from_prev_close(
-                index, daily=self._daily_closes_cache.get(index))
+                index,
+                daily=self._daily_closes_cache.get(index),
+                today_open=self._today_open.get(index),
+                prev_close=self._prev_close.get(index),
+            )
             if gap:
                 out["gap_pct"] = gap.get("gap_pct")
                 out["gap_pts"] = gap.get("gap_pts")
@@ -2246,6 +2263,17 @@ class LivePaperTrader:
             if getattr(df["start"].dt, "tz", None) is not None:
                 df["start"] = df["start"].dt.tz_localize(None)
             df = df.set_index("start")[["open", "high", "low", "close"]]
+            # Capture the previous session's close for live gap computation.
+            # The last bar in warm-up history is the most recent close before
+            # today's session (or the last bar of the previous day at session
+            # start). Store it so compute_gap_from_prev_close can use live data.
+            try:
+                prev_close_val = float(df["close"].iloc[-1])
+                self._prev_close[index] = prev_close_val
+                logging.debug("Warm-up %s: prev_close=%.2f from %s",
+                              index, prev_close_val, df.index[-1])
+            except (IndexError, ValueError, TypeError):
+                self._prev_close[index] = None
             # Mid-session restart: Kite's history already contains the in-progress
             # 15m bar. Hand it to CandleBuilder as `current` so the next tick resumes
             # it; otherwise the first live bar is a duplicate of the same bucket and
@@ -2512,6 +2540,12 @@ class LivePaperTrader:
                         self._day_open_gap[index] = (
                             gap,
                             (gap / prev_close * 100.0) if prev_close else None)
+                        # Capture today's open for live gap computation in
+                        # soft signal fields.
+                        self._today_open[index] = float(curr["open"])
+                        logging.debug("%s: today_open=%.2f prev_close=%.2f gap=%.2fpts (%.2f%%)",
+                                      index, self._today_open[index], prev_close,
+                                      gap, (gap / prev_close * 100.0) if prev_close else 0.0)
                     except Exception:
                         pass
             if candle_start.time() == dtime(9, 15):

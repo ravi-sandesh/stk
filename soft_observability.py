@@ -482,7 +482,9 @@ def load_index_daily_closes(index: str,
 
 def compute_gap_from_prev_close(index: str,
                                 cache_dir: Path = Path(".cache") / "breadth_2y",
-                                daily: Optional[pd.Series] = None
+                                daily: Optional[pd.Series] = None,
+                                today_open: Optional[float] = None,
+                                prev_close: Optional[float] = None
                                 ) -> Optional[dict]:
     """Compute today's gap from previous close (log-only, soft).
 
@@ -492,10 +494,31 @@ def compute_gap_from_prev_close(index: str,
       * gap_pts - today_close - prev_close
       * gap_dir - "up" / "down" / "flat"
 
-    Uses the latest cached hourly close as "today's close" (intraday proxy)
-    and the prior daily close as prev_close. Fail-open: returns None on
-    any error.
+    When *today_open* and *prev_close* are supplied (live mode), the gap is
+    computed from those directly. Otherwise falls back to the cached daily
+    closes (backtest mode). Fail-open: returns None on any error.
     """
+    # Live mode: use supplied open / prev close directly.
+    if today_open is not None and prev_close is not None:
+        try:
+            today_open = float(today_open)
+            prev_close = float(prev_close)
+        except (TypeError, ValueError):
+            return None
+        if not (np.isfinite(prev_close) and np.isfinite(today_open)):
+            return None
+        gap_pts = today_open - prev_close
+        gap_pct = (gap_pts / prev_close * 100.0) if prev_close else 0.0
+        gap_dir = ("up" if gap_pts > 0 else "down" if gap_pts < 0 else "flat")
+        return {
+            "prev_close": round(prev_close, 2),
+            "today_close": round(today_open, 2),
+            "gap_pts": round(gap_pts, 2),
+            "gap_pct": round(gap_pct, 2),
+            "gap_dir": gap_dir,
+        }
+
+    # Backtest mode: fall back to cached daily closes.
     if daily is None:
         daily = load_index_daily_closes(index, cache_dir=cache_dir)
     if daily is None or len(daily) < 2:
