@@ -113,7 +113,7 @@ from shadow_early_exit import ShadowEarlyExitTracker
 from constituent_impact import (fetch_constituent_impacts,
                                  format_constituent_impact,
                                  format_constituent_detail,
-                                 compute_constituent_breakouts)
+                                 fetch_constituent_breakouts)
 from soft_observability import (compute_gap_from_prev_close,
                                 compute_index_correlation,
                                 compute_option_positioning,
@@ -1745,20 +1745,35 @@ class LivePaperTrader:
                 except Exception as exc:
                     logging.debug("Constituent detail log failed: %s", exc)
 
-        # Constituent breakout monitor (log-only, soft).
+        # Constituent breakout monitor (log-only, soft). Uses live 15-minute
+        # Kite candles for the top constituents so the timeframe matches the
+        # index strategy; never blocks entries/exits.
         if self.cfg.constituent_breakout_monitor:
             try:
+                top_by_index: dict[str, list[str]] = {}
+                all_symbols: set[str] = set()
                 for snap in snapshots:
                     idx = snap["index"]
-                    # Top N FF-weighted constituents from this index snapshot.
-                    top_symbols = [r["symbol"] for r in snap.get("top_pos", [])
-                                   + snap.get("top_neg", [])][: self.cfg.constituent_breakout_top_n]
+                    top_symbols = [
+                        r["symbol"] for r in snap.get("top_pos", [])
+                        + snap.get("top_neg", [])][: self.cfg.constituent_breakout_top_n]
                     if not top_symbols:
-                        # Fall back to the top FF-weighted symbols from weights.
                         top_symbols = snap.get("top5_symbols", [])
                     if not top_symbols:
                         continue
-                    breakouts = compute_constituent_breakouts(top_symbols)
+                    top_by_index[idx] = list(top_symbols)
+                    all_symbols.update(top_symbols)
+                live_breakouts = fetch_constituent_breakouts(
+                    self.kite, sorted(all_symbols),
+                    quote_interval="15minute", interval_minutes=15,
+                    lookback_days=5) if all_symbols else {}
+                for idx, top_symbols in top_by_index.items():
+                    breakouts = {
+                        s: live_breakouts.get(
+                            s, {"body_ratio": None, "mc_breakout": False,
+                                "direction": "flat", "error": "no_data"})
+                        for s in top_symbols
+                    }
                     self.constituent_breakouts[idx] = breakouts
                     # Log a compact summary: symbols breaking out in either direction.
                     active = [(s, d.get("direction"), d.get("body_ratio"))
@@ -1769,10 +1784,10 @@ class LivePaperTrader:
                             f"{s} {d} (body {b}x)" for s, d, b in active
                             if d and b is not None)
                         logging.info(
-                            f"[CONST-BREAKOUT] {idx}: {active_txt}")
+                            f"[CONST-BREAKOUT] {idx} 15m: {active_txt}")
                     else:
                         logging.debug(
-                            f"[CONST-BREAKOUT] {idx}: no breakouts among "
+                            f"[CONST-BREAKOUT] {idx} 15m: no breakouts among "
                             f"top {len(top_symbols)} constituents")
             except Exception as exc:
                 logging.debug("Constituent breakout monitor failed: %s: %s",

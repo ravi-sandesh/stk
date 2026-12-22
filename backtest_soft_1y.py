@@ -58,6 +58,7 @@ from backtest_breadth_2y import (
     simulate_trade,
 )
 from soft_observability import rebalance_window
+from constituent_impact import compute_breakout_signals
 
 try:
     import yfinance as yf
@@ -229,6 +230,59 @@ def load_hourly_constituents(index: str, symbols: list[str]) -> pd.DataFrame:
     keep = [s for s in symbols if s in panel.columns]
     panel = panel[keep]
     return panel
+
+
+def load_constituent_breakout_signals(
+    index: str, symbols: list[str],
+) -> dict[str, pd.DataFrame]:
+    """Load cached 5m constituent bars, resample to 15m, compute MC flags.
+
+    The 1h cache (7 bars/day) is too coarse for a 15m mother-candle monitor;
+    the 5m intraday cache is resampled to the live 15m timeframe. Returns
+    {symbol: DataFrame[ts -> long_signal, short_signal, body_ratio]}.
+    """
+    files = sorted(META_DIR.glob(f"intraday_5m_{index.lower()}_*.csv"))
+    if not files:
+        return {}
+    symset = {str(s).strip() for s in symbols if str(s).strip()}
+    best = None
+    best_score = (-1, -10**30)
+    for path in files:
+        try:
+            head = pd.read_csv(path, usecols=["symbol", "ts"])
+        except Exception:
+            continue
+        covered = {str(x).strip() for x in head["symbol"].dropna().unique()}
+        overlap = len(covered & symset)
+        ts = pd.to_datetime(head["ts"], errors="coerce").dropna()
+        start = ts.min().value if not ts.empty else 10**30
+        score = (overlap, -int(start))
+        if score > best_score:
+            best_score = score
+            best = path
+    if best is None:
+        return {}
+    try:
+        raw = pd.read_csv(best, usecols=["symbol", "ts", "open", "high",
+                                         "low", "close"], low_memory=False)
+    except Exception:
+        return {}
+    raw["symbol"] = raw["symbol"].astype(str).str.strip()
+    raw = raw[raw["symbol"].isin(symset)].copy()
+    raw["ts"] = pd.to_datetime(raw["ts"], errors="coerce")
+    raw = raw.dropna(subset=["ts"])
+    out: dict[str, pd.DataFrame] = {}
+    for sym, grp in raw.groupby("symbol"):
+        try:
+            sig = compute_breakout_signals(grp, interval_minutes=15,
+                                           resample=True)
+            if not sig.empty:
+                sig = sig.set_index("ts").sort_index()
+                out[str(sym)] = sig[["long_signal", "short_signal",
+                                     "body_ratio"]]
+        except Exception:
+            continue
+    return out
 
 
 def build_daily_regime(panel: pd.DataFrame) -> pd.DataFrame:
@@ -651,6 +705,17 @@ def build_signal_table(index: str, start: date, end: date,
     tape = build_enriched_tape(index, weights, daily_panel, hourly_cons,
                                industries, idx_hourly)
     daily_regime = build_daily_regime(daily_panel)
+    # 15m constituent mother-candle breakout flags (covered window only).
+    const_break_sig = load_constituent_breakout_signals(index, symbols)
+    const_long = const_short = None
+    if const_break_sig:
+        const_long = pd.DataFrame({
+            s: d["long_signal"] for s, d in const_break_sig.items()})
+        const_short = pd.DataFrame({
+            s: d["short_signal"] for s, d in const_break_sig.items()})
+        idx_c = const_long.index.union(const_short.index).sort_values()
+        const_long = const_long.reindex(idx_c).fillna(False).astype(bool)
+        const_short = const_short.reindex(idx_c).fillna(False).astype(bool)
     trading_dates = sorted({ts.date() for ts in idx_df.index})
     cal = build_calendar(trading_dates)
 
@@ -674,8 +739,6 @@ def build_signal_table(index: str, start: date, end: date,
                 dropped_no_tape += 1
                 continue
             e = same_day.iloc[-1]
-    if dropped_no_tape:
-        print(f"  Dropped {dropped_no_tape} signals (no tape data for entry timestamp)")
         side = int(s["side"])
         row = {
             "index": index,
@@ -763,6 +826,25 @@ def build_signal_table(index: str, start: date, end: date,
         # Calendar context.
         row.update(calendar_for_date(ts.date(), cal))
 
+        # Constituent 15m mother-candle breakouts as of the signal bar close.
+        row["const_breakout_long_count"] = np.nan
+        row["const_breakout_short_count"] = np.nan
+        row["const_breakout_net"] = np.nan
+        row["const_breakout_aligned_count"] = np.nan
+        row["const_breakout_against_count"] = np.nan
+        if const_long is not None and len(const_long):
+            cut = ts + pd.Timedelta(minutes=45)
+            if cut >= const_long.index[0]:
+                pos = int(const_long.index.searchsorted(cut, side="right") - 1)
+                if pos >= 0:
+                    lc = int(const_long.iloc[pos].sum())
+                    sc = int(const_short.iloc[pos].sum())
+                    row["const_breakout_long_count"] = lc
+                    row["const_breakout_short_count"] = sc
+                    row["const_breakout_net"] = lc - sc
+                    row["const_breakout_aligned_count"] = lc if side > 0 else sc
+                    row["const_breakout_against_count"] = sc if side > 0 else lc
+
         # Existing expE soft-filter decisions (defaults: breadth 50, FF 0).
         row["breadth_conflict"] = bool(
             (side > 0 and row["breadth_up_pct"] < 50.0) or
@@ -775,6 +857,8 @@ def build_signal_table(index: str, start: date, end: date,
             row["ff_conflict"])
         rows.append(row)
 
+    if dropped_no_tape:
+        print(f"  Dropped {dropped_no_tape} signals (no tape data for entry timestamp)")
     res = pd.DataFrame(rows)
     if not res.empty:
         res = res.sort_values("datetime").reset_index(drop=True)
@@ -1040,6 +1124,14 @@ def evaluate_all(df: pd.DataFrame, label: str,
                            "median_r": r["median_r"]})
     _bucket("P10 days to expiry", "days_to_expiry")
 
+    # P11: constituent 15m mother-candle breakouts (covered window only).
+    for col, name in (
+            ("const_breakout_aligned_count", "P11 const breakout aligned"),
+            ("const_breakout_net", "P11 const breakout net")):
+        if col in df.columns:
+            _bucket(name, col, bins=[-1000, -0.5, 0.5, 1.5, 3.5, 1000],
+                    labels=["negative", "0", "1", "2-3", "4+"])
+
     # Correlation table
     feature_cols = [
         "breadth_up_pct", "ff_breadth_pct", "breadth_gap_pct",
@@ -1059,6 +1151,9 @@ def evaluate_all(df: pd.DataFrame, label: str,
         "global_asia_move_pct", "global_asia_aligned",
         "india_vix_close", "india_vix_chg_5d",
         "days_to_expiry", "days_to_monthly_expiry",
+        "const_breakout_long_count", "const_breakout_short_count",
+        "const_breakout_net", "const_breakout_aligned_count",
+        "const_breakout_against_count",
     ]
     corr_rows = []
     for c in feature_cols:

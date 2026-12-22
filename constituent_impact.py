@@ -27,7 +27,8 @@ import json
 import logging
 import math
 import os
-from datetime import date, datetime
+import time
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Optional
 from zoneinfo import ZoneInfo
@@ -457,116 +458,343 @@ def compute_index_impact(index: str, changes: pd.DataFrame,
     }
 
 
-def compute_constituent_breakouts(
-    symbols: Iterable[str],
-    hourly_cache_dir: Path = Path(".cache") / "breadth_2y",
-) -> dict[str, dict]:
-    """Mother-candle breakout status per constituent (log-only, soft).
+_BARS_CACHE: dict[tuple, pd.DataFrame] = {}
+_OHLC_COLS = ["ts", "open", "high", "low", "close", "volume"]
 
-    For each symbol, loads the latest cached hourly bar and computes:
-      * body_ratio  - candle body / average of prior 8-bar bodies
-      * mc_breakout - whether close is outside the mother-candle range
-                      (above MC high for LONG, below MC low for SHORT)
-      * direction   - "LONG" if close > MC high, "SHORT" if close < MC low,
-                      else "flat"
 
-    Fail-open: missing cache files or unparseable bars return empty dicts
-    for that symbol. Never raises to the caller.
+def _empty_breakout(error: str, bars: int = 0) -> dict:
+    return {
+        "body_ratio": None,
+        "mc_breakout": False,
+        "direction": "flat",
+        "close": None,
+        "mc_high": None,
+        "mc_low": None,
+        "trend": None,
+        "bars": int(bars),
+        "asof": None,
+        "granularity": None,
+        "error": error,
+    }
+
+
+def _normalize_ohlc_bars(df: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """Normalize any OHLC schema into sorted ts/open/high/low/close/volume."""
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return pd.DataFrame(columns=_OHLC_COLS)
+    cmap = {str(c).strip().lower(): c for c in df.columns}
+    ts_col = cmap.get("ts") or cmap.get("datetime") or cmap.get("date")
+    close_col = cmap.get("close")
+    if ts_col is None or close_col is None:
+        return pd.DataFrame(columns=_OHLC_COLS)
+    out = pd.DataFrame()
+    ts = pd.to_datetime(df[ts_col], errors="coerce")
+    if getattr(ts.dt, "tz", None) is not None:
+        ts = ts.dt.tz_convert(IST).dt.tz_localize(None)
+    out["ts"] = ts
+    for col in ("open", "high", "low", "close"):
+        src = cmap.get(col) or close_col
+        out[col] = pd.to_numeric(df[src], errors="coerce")
+    vol_col = cmap.get("volume")
+    out["volume"] = (pd.to_numeric(df[vol_col], errors="coerce").fillna(0.0)
+                     if vol_col is not None else 0.0)
+    out = out.dropna(subset=["ts", "close"])
+    out = out.sort_values("ts").drop_duplicates(subset=["ts"], keep="last")
+    return out.reset_index(drop=True)
+
+
+def resample_ohlc_bars(bars: pd.DataFrame,
+                       interval_minutes: int = 15) -> pd.DataFrame:
+    """Resample OHLCV bars to a fixed intraday interval (left-labelled)."""
+    df = _normalize_ohlc_bars(bars)
+    if df.empty or not interval_minutes or int(interval_minutes) <= 0:
+        return df
+    agg = (df.set_index("ts")
+             .resample(f"{int(interval_minutes)}min", closed="left", label="left")
+             .agg({"open": "first", "high": "max", "low": "min",
+                   "close": "last", "volume": "sum"})
+             .dropna(subset=["open", "high", "low", "close"]))
+    return agg.reset_index()
+
+
+def compute_breakout_signals(
+    bars: Optional[pd.DataFrame],
+    *,
+    interval_minutes: int = 15,
+    resample: bool = False,
+) -> pd.DataFrame:
+    """Per-bar mother-candle state and breakout flags (matches live rules).
+
+    Mirrors the live index strategy: average body of the prior 8 bars, mother
+    candles have body >= 1.5x avg8 and body >= 70% of range, an active MC
+    stays valid for 50 bars, and a signal is a fresh close beyond the active
+    MC range in the direction of the EMA50 trend with breakout body >= 1x avg8.
     """
-    out: dict[str, dict] = {}
-    for sym in sorted({str(s).strip() for s in symbols if str(s).strip()}):
-        path = hourly_cache_dir / f"cons_{sym}.csv"
-        # Try to find the cache file for this symbol (hash-suffixed names
-        # are also used; fall back to scanning the directory).
-        if not path.exists():
-            alt = _find_constituent_cache(sym, hourly_cache_dir)
-            if alt is None:
-                out[sym] = {"body_ratio": None, "mc_breakout": False,
-                            "direction": "flat", "error": "no_cache"}
-                continue
-            path = alt
-        try:
-            df = pd.read_csv(path)
-            if df.empty or len(df) < 9:
-                out[sym] = {"body_ratio": None, "mc_breakout": False,
-                            "direction": "flat", "error": "insufficient_bars"}
-                continue
-            df = df.sort_values("ts")
-            latest = df.iloc[-1]
-            prior8 = df.iloc[-9:-1]
-            body = abs(float(latest["Close"]) - float(latest["Open"]))
-            avg8 = prior8.apply(
-                lambda r: abs(float(r["Close"]) - float(r["Open"])), axis=1
-            ).mean()
-            body_ratio = body / avg8 if avg8 > 0 else None
-
-            # Mother candle = the bar that set the recent range. Use the
-            # most recent bar whose body exceeds avg8 as the MC reference;
-            # fall back to the latest bar itself.
-            mc = prior8[prior8.apply(
-                lambda r: abs(float(r["Close"]) - float(r["Open"])) > avg8,
-                axis=1
-            )]
-            if not mc.empty:
-                mc_row = mc.iloc[-1]
-                mc_high = float(mc_row["High"])
-                mc_low = float(mc_row["Low"])
-            else:
-                mc_high = float(latest["High"])
-                mc_low = float(latest["Low"])
-
-            close = float(latest["Close"])
-            mc_breakout = False
-            direction = "flat"
-            if body_ratio is not None and body_ratio >= 1.0:
-                if close > mc_high:
-                    mc_breakout = True
-                    direction = "LONG"
-                elif close < mc_low:
-                    mc_breakout = True
-                    direction = "SHORT"
-
-            out[sym] = {
-                "body_ratio": round(body_ratio, 3) if body_ratio else None,
-                "mc_breakout": mc_breakout,
-                "direction": direction,
-                "close": round(close, 2),
-                "mc_high": round(mc_high, 2),
-                "mc_low": round(mc_low, 2),
-                "error": None,
-            }
-        except Exception as exc:
-            out[sym] = {"body_ratio": None, "mc_breakout": False,
-                        "direction": "flat", "error": str(exc)}
+    df = (resample_ohlc_bars(bars, interval_minutes) if resample
+          else _normalize_ohlc_bars(bars))
+    if len(df) < 9:
+        return pd.DataFrame()
+    body = (df["close"] - df["open"]).abs()
+    rng = df["high"] - df["low"]
+    avg8 = body.rolling(8).mean().shift(1)
+    is_mc = (body >= 1.5 * avg8) & (body >= 0.70 * rng) & (avg8 > 0)
+    out = df.copy()
+    out["body"] = body
+    out["avg_body_8"] = avg8
+    out["body_ratio"] = (body / avg8).where(avg8 > 0)
+    out["active_mc_high"] = df["high"].where(is_mc).ffill(limit=50)
+    out["active_mc_low"] = df["low"].where(is_mc).ffill(limit=50)
+    out["ema_50"] = df["close"].ewm(span=50, adjust=False).mean()
+    out["trend"] = (out["close"] > out["ema_50"]).map({True: "UP", False: "DOWN"})
+    prev_close = out["close"].shift(1)
+    prev_high = out["active_mc_high"].shift(1)
+    prev_low = out["active_mc_low"].shift(1)
+    body_ok = out["body_ratio"] >= 1.0
+    out["long_signal"] = (
+        body_ok & out["active_mc_high"].notna() & prev_high.notna()
+        & (out["close"] > out["active_mc_high"])
+        & (prev_close <= prev_high) & (out["trend"] == "UP"))
+    out["short_signal"] = (
+        body_ok & out["active_mc_low"].notna() & prev_low.notna()
+        & (out["close"] < out["active_mc_low"])
+        & (prev_close >= prev_low) & (out["trend"] == "DOWN"))
     return out
 
 
-def _find_constituent_cache(sym: str, cache_dir: Path) -> Optional[Path]:
-    """Locate a per-constituent hourly cache file by symbol name.
-
-    Files are named like cons_<hash>.csv with a symbol column; scan for the
-    first file whose any row contains the symbol. Returns None if not found.
-    """
+def compute_symbol_breakout(
+    bars: Optional[pd.DataFrame],
+    *,
+    interval_minutes: int = 15,
+    resample: bool = False,
+) -> dict:
+    """Mother-candle breakout status at the latest bar for one symbol."""
+    df = (resample_ohlc_bars(bars, interval_minutes) if resample
+          else _normalize_ohlc_bars(bars))
+    if len(df) < 9:
+        return _empty_breakout("insufficient_bars", len(df))
     try:
-        directory = Path(cache_dir)
+        sig = compute_breakout_signals(df)
+        if sig.empty:
+            return _empty_breakout("insufficient_bars", len(df))
+        last = sig.iloc[-1]
+        mc_high = last["active_mc_high"]
+        mc_low = last["active_mc_low"]
+        body_ratio = last["body_ratio"]
+        body_ratio = (float(body_ratio) if pd.notna(body_ratio)
+                      and math.isfinite(float(body_ratio)) else None)
+        direction = ("LONG" if bool(last["long_signal"]) else
+                     "SHORT" if bool(last["short_signal"]) else "flat")
+        return {
+            "body_ratio": round(body_ratio, 3) if body_ratio is not None else None,
+            "mc_breakout": direction != "flat",
+            "direction": direction,
+            "close": round(float(last["close"]), 2),
+            "mc_high": round(float(mc_high), 2) if pd.notna(mc_high) else None,
+            "mc_low": round(float(mc_low), 2) if pd.notna(mc_low) else None,
+            "trend": str(last["trend"]),
+            "bars": int(len(df)),
+            "asof": pd.Timestamp(df["ts"].iloc[-1]).strftime("%Y-%m-%d %H:%M"),
+            "granularity": None,
+            "error": None,
+        }
+    except Exception as exc:
+        return _empty_breakout(str(exc), len(df))
+
+
+def _load_cache_bars(cache_dir: Path, patterns: tuple[str, ...]) -> pd.DataFrame:
+    """Load and cache combined symbol/ts OHLC bars from cache CSV files."""
+    cols = ["symbol"] + _OHLC_COLS
+    directory = Path(cache_dir)
+    try:
         if not directory.exists():
-            return None
-        for path in sorted(directory.glob("cons_*.csv")):
-            try:
-                header = pd.read_csv(path, nrows=0)
-                if "symbol" not in {str(c).strip().lower()
-                                    for c in header.columns}:
-                    continue
-                # Cheap check: read just the symbol column.
-                syms = pd.read_csv(path, usecols=["symbol"],
-                                   dtype=str)["symbol"].dropna()
-                if (syms.astype(str).str.strip() == sym).any():
-                    return path
-            except Exception:
+            return pd.DataFrame(columns=cols)
+        paths = sorted(p for pat in patterns for p in directory.glob(pat))
+        if not paths:
+            return pd.DataFrame(columns=cols)
+        key = (str(directory), patterns,
+               tuple((str(p), p.stat().st_mtime_ns, p.stat().st_size)
+                     for p in paths))
+    except OSError:
+        return pd.DataFrame(columns=cols)
+    cached = _BARS_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    frames: list[pd.DataFrame] = []
+    for path in paths:
+        try:
+            header = pd.read_csv(path, nrows=0)
+            cmap = {str(c).strip().lower(): c for c in header.columns}
+            if not {"symbol", "ts", "close"} <= set(cmap):
                 continue
-    except Exception:
-        pass
-    return None
+            keep = ["symbol", "ts"] + [
+                c for c in ("open", "high", "low", "close", "volume")
+                if c in cmap]
+            raw = pd.read_csv(path, usecols=[cmap[c] for c in keep],
+                              low_memory=False)
+            raw.columns = keep
+            raw["symbol"] = raw["symbol"].astype(str).str.strip()
+            ts = pd.to_datetime(raw["ts"], errors="coerce")
+            if getattr(ts.dt, "tz", None) is not None:
+                ts = ts.dt.tz_convert(IST).dt.tz_localize(None)
+            raw["ts"] = ts
+            close = pd.to_numeric(raw["close"], errors="coerce")
+            raw["close"] = close
+            for c in ("open", "high", "low"):
+                raw[c] = (pd.to_numeric(raw[c], errors="coerce")
+                          if c in raw.columns else close)
+            raw["volume"] = (pd.to_numeric(raw["volume"], errors="coerce")
+                             .fillna(0.0) if "volume" in raw.columns else 0.0)
+            raw = raw.dropna(subset=["ts", "close", "symbol"])
+            frames.append(raw[cols])
+        except Exception:
+            continue
+    if frames:
+        out = (pd.concat(frames, ignore_index=True)
+                 .sort_values(["symbol", "ts"])
+                 .drop_duplicates(subset=["symbol", "ts"], keep="last")
+                 .reset_index(drop=True))
+    else:
+        out = pd.DataFrame(columns=cols)
+    _BARS_CACHE[key] = out
+    return out
+
+
+def compute_constituent_breakouts(
+    symbols: Iterable[str],
+    hourly_cache_dir: Path = Path(".cache") / "breadth_2y",
+    *,
+    bars_by_symbol: Optional[dict[str, pd.DataFrame]] = None,
+    intraday_cache_dir: Path = BASE_DIR / ".cache" / "constituents",
+    interval_minutes: int = 15,
+) -> dict[str, dict]:
+    """Mother-candle breakout status per constituent (log-only, soft).
+
+    Uses 15-minute bars (matching the live index candle timeframe). Bars can
+    be supplied directly via *bars_by_symbol* (e.g. fetched live from Kite),
+    otherwise cached 5-minute constituent bars are resampled to 15 minutes,
+    falling back to the legacy hourly cache only when no 5-minute data exists.
+
+    Fail-open: missing data or unparseable bars return an error status for
+    that symbol. Never raises to the caller.
+    """
+    unique = sorted({str(s).strip() for s in symbols if str(s).strip()})
+    out: dict[str, dict] = {}
+    if not unique:
+        return out
+
+    if bars_by_symbol is not None:
+        for sym in unique:
+            frame = bars_by_symbol.get(sym)
+            if frame is None or (isinstance(frame, pd.DataFrame) and frame.empty):
+                out[sym] = _empty_breakout("no_data")
+                continue
+            res = compute_symbol_breakout(frame, interval_minutes=interval_minutes,
+                                          resample=False)
+            res["granularity"] = f"{interval_minutes}m"
+            out[sym] = res
+        return out
+
+    intraday = _load_cache_bars(Path(intraday_cache_dir),
+                                ("intraday_5m_*.csv",))
+    if not intraday.empty:
+        intraday = intraday[intraday["symbol"].isin(unique)]
+    intra_groups = ({str(sym): grp for sym, grp in intraday.groupby("symbol")}
+                    if not intraday.empty else {})
+    hourly = _load_cache_bars(Path(hourly_cache_dir), ("cons_*.csv",))
+    if not hourly.empty:
+        hourly = hourly[hourly["symbol"].isin(unique)]
+    hourly_groups = ({str(sym): grp for sym, grp in hourly.groupby("symbol")}
+                     if not hourly.empty else {})
+
+    for sym in unique:
+        try:
+            grp = intra_groups.get(sym)
+            if grp is not None and len(grp) >= 9:
+                res = compute_symbol_breakout(grp, resample=True,
+                                              interval_minutes=interval_minutes)
+                res["granularity"] = f"{interval_minutes}m (from 5m cache)"
+                out[sym] = res
+                continue
+            hgrp = hourly_groups.get(sym)
+            if hgrp is not None and len(hgrp) >= 9:
+                res = compute_symbol_breakout(hgrp)
+                res["granularity"] = "60m (legacy cache)"
+                out[sym] = res
+                continue
+            out[sym] = _empty_breakout("no_cache")
+        except Exception as exc:
+            out[sym] = _empty_breakout(str(exc))
+    return out
+
+
+def fetch_constituent_breakouts(
+    kite,
+    symbols: Iterable[str],
+    *,
+    quote_interval: str = "15minute",
+    interval_minutes: int = 15,
+    lookback_days: int = 5,
+    sleep_seconds: float = 0.35,
+    now: Optional[datetime] = None,
+) -> dict[str, dict]:
+    """Fetch 15-minute constituent candles via Kite and evaluate breakouts.
+
+    Resolves instrument tokens with one batched quote call, fetches recent
+    historical candles per symbol (paced to stay under Kite's 3 req/s limit),
+    and runs the same mother-candle rules as the live index strategy. Log-only
+    and fail-open: any network/parse problem returns an error entry or empty
+    dict, never raising into the trading loop.
+    """
+    unique = sorted({str(s).strip() for s in symbols if str(s).strip()})
+    if not unique or kite is None:
+        return {}
+    if not hasattr(kite, "quote") or not hasattr(kite, "historical_data"):
+        return {}
+    try:
+        quotes = kite.quote([f"NSE:{sym}" for sym in unique])
+    except Exception as exc:
+        logging.debug("Constituent breakout quote failed: %s: %s",
+                      type(exc).__name__, exc)
+        return {}
+    if not isinstance(quotes, dict):
+        return {}
+    tokens: dict[str, int] = {}
+    for sym in unique:
+        item = quotes.get(f"NSE:{sym}")
+        if isinstance(item, (list, tuple)):
+            item = item[0] if item else None
+        if not isinstance(item, dict):
+            continue
+        tok = item.get("instrument_token")
+        try:
+            if tok is not None:
+                tokens[sym] = int(tok)
+        except (TypeError, ValueError):
+            continue
+
+    end = now or datetime.now(IST).replace(tzinfo=None)
+    start = end - timedelta(days=max(1, int(lookback_days)))
+    frames: dict[str, pd.DataFrame] = {}
+    fetches = 0
+    for sym, tok in tokens.items():
+        if fetches and sleep_seconds > 0:
+            time.sleep(sleep_seconds)
+        fetches += 1
+        try:
+            rows = kite.historical_data(tok, start, end, quote_interval)
+            if rows:
+                frames[sym] = pd.DataFrame(rows).rename(
+                    columns={"date": "ts"})
+        except Exception as exc:
+            logging.debug("Constituent breakout history failed for %s: %s: %s",
+                          sym, type(exc).__name__, exc)
+
+    out = compute_constituent_breakouts(
+        unique, bars_by_symbol=frames, interval_minutes=interval_minutes)
+    for row in out.values():
+        row["granularity"] = quote_interval
+    return out
 
 
 def format_constituent_impact(snap: dict) -> str:
