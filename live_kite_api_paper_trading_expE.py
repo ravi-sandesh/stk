@@ -2461,7 +2461,7 @@ class LivePaperTrader:
         with self.lock:
             df = compute_indicators(self.candles[index].closed_dataframe())
             self.indicator_df[index] = df
-            if len(df) < self.cfg.min_candles:
+            if len(df) < max(2, self.cfg.min_candles):
                 if index not in self._short_history_warned:
                     self._short_history_warned.add(index)
                     logging.warning("[WARMUP] %s has only %d candles buffered (need "

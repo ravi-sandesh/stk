@@ -272,11 +272,11 @@ def simulate_trade(df, sig, end_idx, leverage, sl_pct, target_pct, scale_pct, sc
         close_move = (float(bar["Close"]) - entry_spot) / entry_spot * 100 * direction * leverage
         mfe = max(mfe, high_move); mae = min(mae, low_move)
 
-        if not scaled and low_move <= stop_pct * 100:
-            exit_move = stop_pct * 100; exit_reason = "STOP"; exit_ts = ts; break
         if (not scaled and scale_pct > 0 and high_move >= scale_pct * 100 and not scale_done):
             scaled = True; scale_done = True
             stop_level = scale_pct * 0.5  # lock half distance
+        if not scaled and low_move <= stop_pct * 100:
+            exit_move = stop_pct * 100; exit_reason = "STOP"; exit_ts = ts; break
         if scaled and low_move <= stop_level * 100:
             exit_move = stop_level * 100; exit_reason = "SCALED_SL"; exit_ts = ts; break
         if high_move >= target_pct * 100:

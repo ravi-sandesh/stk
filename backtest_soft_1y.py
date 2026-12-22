@@ -639,6 +639,9 @@ def build_signal_table(index: str, start: date, end: date,
     sig = generate_signals(idx_df).dropna(subset=["datetime"])
     sig["datetime"] = pd.to_datetime(sig["datetime"])
     sig = sig[(sig["datetime"].dt.date >= start) & (sig["datetime"].dt.date <= end)]
+    # Exclude entries at or after trade_end (15:15): the live bot refuses them
+    # and there are no subsequent bars to simulate an exit.
+    sig = sig[sig["datetime"].dt.time < pd.Timestamp("15:15").time()]
     if sig.empty:
         return pd.DataFrame()
 
@@ -656,6 +659,7 @@ def build_signal_table(index: str, start: date, end: date,
         date_end[ts.date()] = i
 
     rows = []
+    dropped_no_tape = 0
     for _, s in sig.iterrows():
         ts = pd.Timestamp(s["datetime"])
         end_idx = date_end.get(ts.date(), len(idx_df) - 1)
@@ -667,8 +671,11 @@ def build_signal_table(index: str, start: date, end: date,
             same_day = tape[tape.index.date == ts.date()]
             same_day = same_day[same_day.index <= ts]
             if same_day.empty:
+                dropped_no_tape += 1
                 continue
             e = same_day.iloc[-1]
+    if dropped_no_tape:
+        print(f"  Dropped {dropped_no_tape} signals (no tape data for entry timestamp)")
         side = int(s["side"])
         row = {
             "index": index,
