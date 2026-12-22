@@ -1242,6 +1242,11 @@ class LivePaperTrader:
         self.flow_snapshot: dict = {}
         self._last_flow_attempt_date: Optional[date] = None
         self._flows_inflight = False
+        # Cached daily closes for gap computation (log-only, soft).
+        # Loaded once at startup to avoid re-reading CSV on every signal.
+        self._daily_closes_cache: dict[str, Optional[pd.Series]] = {}
+        for idx in self.indices:
+            self._daily_closes_cache[idx] = None
         self.day_realized_pnl = 0.0
         self.trading_halted_today = False
         self.halt_reason = ""
@@ -1304,6 +1309,15 @@ class LivePaperTrader:
         # or hand back a fresh rule-1 daily budget.
         if restore_state:
             self._restore_state_from_log()
+
+        # Pre-load daily closes for gap computation (log-only, soft).
+        # Avoids re-reading CSV from disk on every signal evaluation.
+        from soft_observability import load_index_daily_closes
+        for idx in self.indices:
+            try:
+                self._daily_closes_cache[idx] = load_index_daily_closes(idx)
+            except Exception:
+                self._daily_closes_cache[idx] = None
 
     # ---------------------------------------------------------------- setup
     def initialize(self) -> None:
@@ -2097,7 +2111,8 @@ class LivePaperTrader:
             cal = self._calendar_context(index)
             out.update(cal)
             # Gap from previous close (log-only, soft).
-            gap = compute_gap_from_prev_close(index)
+            gap = compute_gap_from_prev_close(
+                index, daily=self._daily_closes_cache.get(index))
             if gap:
                 out["gap_pct"] = gap.get("gap_pct")
                 out["gap_pts"] = gap.get("gap_pts")

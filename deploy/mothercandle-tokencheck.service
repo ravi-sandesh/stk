@@ -1,0 +1,16 @@
+[Unit]
+Description=Mother Candle Kite access-token check (ntfy alert when stale)
+Documentation=file://@APP_DIR@/deploy/DEPLOY_OCI.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@RUN_USER@
+WorkingDirectory=@APP_DIR@
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Kolkata
+ExecStart=@APP_DIR@/venv/bin/python @APP_DIR@/check_token.py
+# Exit 1 means "token stale, alert sent". That is the expected outcome of a
+# check, not a service failure, so it must not show up red in systemctl.
+SuccessExitStatus=0 1

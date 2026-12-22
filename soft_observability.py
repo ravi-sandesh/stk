@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Iterable, Optional
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -480,7 +481,8 @@ def load_index_daily_closes(index: str,
 
 
 def compute_gap_from_prev_close(index: str,
-                                cache_dir: Path = Path(".cache") / "breadth_2y"
+                                cache_dir: Path = Path(".cache") / "breadth_2y",
+                                daily: Optional[pd.Series] = None
                                 ) -> Optional[dict]:
     """Compute today's gap from previous close (log-only, soft).
 
@@ -494,11 +496,14 @@ def compute_gap_from_prev_close(index: str,
     and the prior daily close as prev_close. Fail-open: returns None on
     any error.
     """
-    daily = load_index_daily_closes(index, cache_dir=cache_dir)
+    if daily is None:
+        daily = load_index_daily_closes(index, cache_dir=cache_dir)
     if daily is None or len(daily) < 2:
         return None
     prev_close = float(daily.iloc[-2])
     today_close = float(daily.iloc[-1])
+    if not (np.isfinite(prev_close) and np.isfinite(today_close)):
+        return None
     gap_pts = today_close - prev_close
     gap_pct = (gap_pts / prev_close * 100.0) if prev_close else 0.0
     gap_dir = ("up" if gap_pts > 0 else "down" if gap_pts < 0 else "flat")
@@ -534,8 +539,7 @@ def compute_index_correlation(idx1: str, idx2: str,
     d1_aligned = d1.loc[common]
     d2_aligned = d2.loc[common]
     r1 = d1_aligned.pct_change().dropna()
-    r2 = r1.index.map(d2_aligned.pct_change().dropna())
-    r2 = pd.Series(r2, index=r1.index).dropna()
+    r2 = d2_aligned.pct_change().reindex(r1.index).dropna()
     common_idx = r1.index.intersection(r2.index)
     if len(common_idx) < window + 1:
         return None

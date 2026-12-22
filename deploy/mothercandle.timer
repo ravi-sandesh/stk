@@ -1,0 +1,12 @@
+[Unit]
+Description=Start the Mother Candle paper trader at 09:00 IST on weekdays
+
+[Timer]
+# Timezone is Asia/Kolkata (set by deploy/install_oci.sh).
+OnCalendar=Mon..Fri 09:00:00
+# Do NOT start a missed run late (e.g. after a reboot at 14:00).
+Persistent=false
+Unit=mothercandle.service
+
+[Install]
+WantedBy=timers.target

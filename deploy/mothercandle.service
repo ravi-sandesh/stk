@@ -1,0 +1,30 @@
+[Unit]
+Description=Mother Candle Nifty paper trader (Experiment 3)
+Documentation=file://@APP_DIR@/deploy/DEPLOY_OCI.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@RUN_USER@
+WorkingDirectory=@APP_DIR@
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Kolkata
+# Real fills: market orders fill at ask/bid, not the mark. 0.10 pts/side is the
+# observed NIFTY weekly slippage; without it paper P&L is optimistic.
+Environment=KITE_SLIPPAGE=0.10
+ExecStart=@APP_DIR@/venv/bin/python @APP_DIR@/live_kite_api_paper_trading.py
+# Paper mode: the script never sends real orders, so this is safe to leave running.
+Restart=on-failure
+RestartSec=30
+# The bot exits by itself at 15:40 IST (config session_end, after the 15:25
+# square-off). RuntimeMaxSec is only a backstop: at 6.5h it was measured from
+# the service start, so an 08:38 token refresh killed the bot at 15:08 and the
+# restart forgot the two open positions.
+RuntimeMaxSec=43200
+# SIGTERM is handled in-process: square off open positions, write the CSV rows,
+# then exit. Give that time before systemd escalates to SIGKILL.
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

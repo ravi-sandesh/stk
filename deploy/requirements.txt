@@ -1,0 +1,6 @@
+# Pinned to the versions validated on this project (Nov 2026).
+# Python 3.12+ is required by pandas 3.x, so use Ubuntu 24.04 on OCI.
+kiteconnect==5.2.2
+numpy==2.2.6
+pandas==3.0.6
+pandas-ta==0.4.71b0

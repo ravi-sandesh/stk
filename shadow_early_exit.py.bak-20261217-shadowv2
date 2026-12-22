@@ -1,0 +1,262 @@
+"""Shadow early-exit tracker for expD (log-only, never modifies live exits).
+
+While a position is open, every option tick is replayed through a set of
+hypothetical rules without touching the live stop/target. Results are
+appended to the trade ledger as sh_* columns for out-of-sample measurement.
+
+Rules tracked:
+
+  sh_sl6            premium drops -6% from entry (tighter stop than expD's -8%)
+  sh_mc_tick        spot re-enters the Mother Candle on the raw tick
+  sh_mc_1m          spot re-enters the Mother Candle at the 1-minute close
+                    (filters brief wicks)
+  sh_ts30           30 minutes elapsed and the trade is underwater (< 0%)
+  sh_atr_trigger    premium reaches the ATR-normalized scale level:
+                    entry + k x 0.5 x spot_ATR(14)  (approx delta 0.5 option
+                    move for a k x ATR spot move). Compared against the live
+                    +20% trigger to see whether it would have fired earlier.
+
+Pre-entry shadow flags (set at entry, log-only):
+
+  sh_premium_atr_cap   premium_atr above the configured cap (default 7.0x)
+  sh_body_ratio_hi     body above the raised threshold (default 0.70x avg8)
+  sh_break_atr_hi      break_atr above the raised threshold (default 0.50x)
+  sh_daily_trade_num   trade number within the session day (1 = first)
+
+All rules are log-only: no live stop, target, scale or exit is ever changed.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Optional
+
+
+@dataclass
+class ShadowHit:
+    triggered: bool = False
+    ts: Optional[str] = None
+    elapsed_min: Optional[float] = None
+    premium: Optional[float] = None
+    spot: Optional[float] = None
+    est_gross_pnl: Optional[float] = None
+
+
+@dataclass
+class TradeShadowState:
+    trade_id: str
+    entry_dt: datetime
+    entry_premium: float
+    option_type: str            # "CE" or "PE"
+    mc_high: float
+    mc_low: float
+    q1_lots: int
+    lot_size: int
+    slippage_per_side: float = 0.10
+
+    # --- ATR-normalized scale trigger (log-only) ---
+    atr_trigger_k: float = 1.0          # k x ATR spot move
+    atr_trigger_px: Optional[float] = None   # premium level where it fires
+    atr_trigger_hit: bool = False
+    atr_trigger_min: Optional[float] = None
+    atr_trigger_vs_20pct: Optional[float] = None  # min earlier than +20% trig
+
+    # --- hit records ---
+    mc_tick_hit: ShadowHit = field(default_factory=ShadowHit)
+    mc_1m_close_hit: ShadowHit = field(default_factory=ShadowHit)
+    sl_6pct_hit: ShadowHit = field(default_factory=ShadowHit)
+    ts_30m_red_hit: ShadowHit = field(default_factory=ShadowHit)
+
+    # --- pre-entry flags ---
+    premium_atr_cap: bool = False
+    body_ratio_hi: bool = False
+    break_atr_hi: bool = False
+    sh_daily_trade_num: Optional[int] = None
+
+    # --- 1-minute spot candle rolling state ---
+    _cur_min_key: Optional[tuple] = None
+    _last_spot_in_min: Optional[float] = None
+    _last_ts_in_min: Optional[datetime] = None
+
+    # spot price at entry (for ATR trigger computation)
+    _entry_spot: Optional[float] = None
+
+    def _is_back_in_mc(self, spot: float) -> bool:
+        if spot is None:
+            return False
+        if self.option_type == "CE":
+            return spot <= self.mc_high
+        return spot >= self.mc_low
+
+    def _record(self, hit: ShadowHit, ts: datetime, prem: float,
+                spot: float) -> None:
+        if hit.triggered:
+            return
+        hit.triggered = True
+        hit.ts = ts.strftime("%Y-%m-%d %H:%M:%S.%f")
+        hit.elapsed_min = round((ts - self.entry_dt).total_seconds() / 60.0, 2)
+        hit.premium = round(prem, 2)
+        hit.spot = round(spot, 2) if spot is not None else None
+        hit.est_gross_pnl = round(
+            (prem - self.slippage_per_side - self.entry_premium)
+            * self.q1_lots * self.lot_size, 2)
+
+    def set_entry_spot(self, spot: float) -> None:
+        self._entry_spot = spot
+        # ATR-normalized scale level: entry premium + k x 0.5 x spot ATR.
+        # Assumes delta ~0.5 for ATM options, so a k x ATR spot move moves
+        # the option roughly 0.5 x k x ATR points.
+        if self.atr_trigger_px is None and self._entry_spot is not None:
+            # spot_atr must be set separately via set_spot_atr()
+            pass
+
+    def set_spot_atr(self, atr: float) -> None:
+        """Spot ATR(14) at entry - used to compute the ATR trigger level."""
+        if self._entry_spot is not None and atr is not None and atr > 0:
+            # option move per 1 ATR spot move ≈ 0.5 x ATR (delta ~0.5)
+            self.atr_trigger_px = self.entry_premium + \
+                self.atr_trigger_k * 0.5 * atr
+
+    def on_tick(self, ts: datetime, spot: float, prem: float) -> None:
+        elapsed_min = (ts - self.entry_dt).total_seconds() / 60.0
+        ret_pct = (prem - self.entry_premium) / self.entry_premium * 100.0
+
+        # --- ATR-normalized scale trigger (price-based) ---
+        if (not self.atr_trigger_hit and self.atr_trigger_px is not None
+                and prem >= self.atr_trigger_px):
+            self.atr_trigger_hit = True
+            self.atr_trigger_min = round(elapsed_min, 2)
+
+        # 1. Spot re-enters the Mother Candle on the raw tick.
+        if (not self.mc_tick_hit.triggered
+                and self._is_back_in_mc(spot)):
+            self._record(self.mc_tick_hit, ts, prem, spot)
+
+        # 2. Spot re-enters at the 1-minute close (filters brief wicks).
+        min_key = (ts.year, ts.month, ts.day, ts.hour, ts.minute)
+        if (self._cur_min_key is not None and min_key != self._cur_min_key
+                and not self.mc_1m_close_hit.triggered
+                and self._is_back_in_mc(self._last_spot_in_min)):
+            self._record(self.mc_1m_close_hit, self._last_ts_in_min,
+                         self._last_prem_in_min, self._last_spot_in_min)
+        self._cur_min_key = min_key
+        self._last_spot_in_min = spot
+        self._last_ts_in_min = ts
+
+        # 3. Tighter -6% stop-loss.
+        if not self.sl_6pct_hit.triggered and ret_pct <= -6.0:
+            self._record(self.sl_6pct_hit, ts, prem, spot)
+
+        # 4. 30-minute time-stop while underwater.
+        if (not self.ts_30m_red_hit.triggered
+                and elapsed_min >= 30.0 and ret_pct < 0.0):
+            self._record(self.ts_30m_red_hit, ts, prem, spot)
+
+    def to_csv_fields(self) -> dict:
+        out: dict = {}
+        # ATR trigger
+        out["sh_atr_trigger_px"] = (round(self.atr_trigger_px, 2)
+                                    if self.atr_trigger_px is not None else "")
+        out["sh_atr_trigger_hit"] = self.atr_trigger_hit
+        out["sh_atr_trigger_min"] = self.atr_trigger_min
+        out["sh_atr_trigger_vs_20pct"] = self.atr_trigger_vs_20pct
+        # Hit records
+        for prefix, h in [
+                ("sh_mc_tick", self.mc_tick_hit),
+                ("sh_mc_1m", self.mc_1m_close_hit),
+                ("sh_sl6", self.sl_6pct_hit),
+                ("sh_ts30", self.ts_30m_red_hit)]:
+            out[f"{prefix}_hit"] = h.triggered
+            out[f"{prefix}_ts"] = h.ts
+            out[f"{prefix}_min"] = h.elapsed_min
+            out[f"{prefix}_prem"] = h.premium
+            out[f"{prefix}_spot"] = h.spot
+            out[f"{prefix}_gross_pnl"] = h.est_gross_pnl
+        # Pre-entry flags
+        out["sh_premium_atr_cap"] = self.premium_atr_cap
+        out["sh_body_ratio_hi"] = self.body_ratio_hi
+        out["sh_break_atr_hi"] = self.break_atr_hi
+        out["sh_daily_trade_num"] = self.sh_daily_trade_num
+        return out
+
+
+class ShadowEarlyExitTracker:
+    def __init__(self, slippage_per_side: float = 0.10,
+                 atr_trigger_k: float = 1.0):
+        self.slippage_per_side = slippage_per_side
+        self.atr_trigger_k = atr_trigger_k
+        self._active: dict[str, TradeShadowState] = {}
+
+    def register(
+        self,
+        trade_id: str,
+        entry_dt: datetime,
+        entry_premium: float,
+        option_type: str,
+        mc_high: float,
+        mc_low: float,
+        q1_lots: int,
+        lot_size: int,
+        entry_spot: Optional[float] = None,
+        spot_atr: Optional[float] = None,
+        premium_atr_cap: bool = False,
+        body_ratio_hi: bool = False,
+        break_atr_hi: bool = False,
+    ) -> None:
+        st = TradeShadowState(
+            trade_id=trade_id,
+            entry_dt=entry_dt,
+            entry_premium=entry_premium,
+            option_type=option_type,
+            mc_high=mc_high,
+            mc_low=mc_low,
+            q1_lots=q1_lots,
+            lot_size=lot_size,
+            slippage_per_side=self.slippage_per_side,
+            atr_trigger_k=self.atr_trigger_k,
+            premium_atr_cap=premium_atr_cap,
+            body_ratio_hi=body_ratio_hi,
+            break_atr_hi=break_atr_hi,
+        )
+        st.set_entry_spot(entry_spot if entry_spot is not None else entry_premium)
+        st.set_spot_atr(spot_atr)
+        self._active[trade_id] = st
+
+    def on_tick(self, trade_id: str, ts: datetime, spot: float,
+                prem: float) -> None:
+        st = self._active.get(trade_id)
+        if st is not None:
+            st.on_tick(ts, spot, prem)
+
+    def pop_summary(self, trade_id: str) -> dict:
+        st = self._active.pop(trade_id, None)
+        return st.to_csv_fields() if st is not None else {}
+
+    def active_count(self) -> int:
+        return len(self._active)
+
+    def set_atr_trigger_vs_20pct(self, trade_id: str,
+                                 v20_min: Optional[float]) -> None:
+        """Minutes by which the ATR trigger beat the +20% trigger (neg=earlier)."""
+        st = self._active.get(trade_id)
+        if st is not None:
+            st.atr_trigger_vs_20pct = v20_min
+
+    def set_daily_trade_num(self, trade_id: str, num: int) -> None:
+        st = self._active.get(trade_id)
+        if st is not None:
+            st.sh_daily_trade_num = num  # type: ignore[attr-defined]
+
+
+if __name__ == "__main__":  # pragma: no cover - manual smoke test
+    from datetime import timedelta
+
+    tr = ShadowEarlyExitTracker()
+    entry = datetime(2026, 12, 15, 10, 0)
+    tr.register("t1", entry, 200.0, "PE", 25953.0, 25892.0, 6, 65,
+                entry_spot=25850.0, spot_atr=52.0,
+                premium_atr_cap=False, body_ratio_hi=True, break_atr_hi=False)
+    # Spot dips back into the MC at 10:10, premium -7% at 10:20.
+    tr.on_tick("t1", entry + timedelta(minutes=10), 25900.0, 186.0)
+    tr.on_tick("t1", entry + timedelta(minutes=20), 25940.0, 188.0)
+    print(tr.pop_summary("t1"))

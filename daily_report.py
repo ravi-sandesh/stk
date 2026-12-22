@@ -57,7 +57,7 @@ def _safe_num(val, default=0.0):
 
 
 def _pct(n: float, d: float) -> str:
-    if not d or d == 0:
+    if pd.isna(d) or d == 0:
         return "n/a"
     return f"{n / d * 100:.1f}%"
 
@@ -97,6 +97,7 @@ def arm_daily(trade_csv: Path, signal_csv: Path, daily_csv: Path, tag: str,
         t = trades.copy()
         if "entry_time" in t.columns:
             t["entry_time"] = pd.to_datetime(t["entry_time"], errors="coerce")
+            t = t.dropna(subset=["entry_time"])
             t = t[t["entry_time"].dt.date == target_date]
         result["trades"] = len(t)
         if len(t) > 0:

@@ -1,0 +1,13 @@
+[Unit]
+Description=Weekday pre-market Kite token check (08:20 and 08:55 IST)
+
+[Timer]
+# Two tries so a missed first alert still leaves time to refresh before 09:15.
+OnCalendar=Mon..Fri 08:20:00
+OnCalendar=Mon..Fri 08:55:00
+# Never fire a missed check late (e.g. after a 14:00 reboot).
+Persistent=false
+Unit=mothercandle-tokencheck.service
+
+[Install]
+WantedBy=timers.target

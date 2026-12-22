@@ -1,0 +1,7 @@
+[0;1;32m●[0m mothercandle.timer - Start the Mother Candle paper trader at 09:00 IST on weekdays
+     Loaded: loaded (]8;;file://instance-20260831-1734/etc/systemd/system/mothercandle.timer/etc/systemd/system/mothercandle.timer]8;;; [0;1;32menabled[0m; preset: [0;1;32menabled[0m)
+     Active: [0;1;32mactive (waiting)[0m since Fri 2026-11-13 06:57:34 IST; 3 days ago
+    Trigger: Tue 2026-11-17 09:00:00 IST; 12h left
+   Triggers: [0;1;32m●[0m mothercandle.service
+
+Nov 13 06:57:34 instance-20260831-1734 systemd[1]: Started mothercandle.timer - Start the Mother Candle paper trader at 09:00 IST on weekdays.
