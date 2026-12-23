@@ -16,6 +16,11 @@ Evaluates the log-only features added to expE over the last year of cached
   * Advance-decline line / McClellan oscillator
   * 52-week new highs / new lows / % above 200DMA
   * Weekly/monthly expiry and semi-annual Nifty rebalance calendar
+  * Log-only relative-value / hedge / whiplash proxies: index-vs-FF-basket
+    basis + alert, constituent dispersion, Black-Scholes VIX/spot insurance
+    cost proxy and a whiplash-risk proxy. Option OI/PCR/GEX, option flow,
+    real option premiums/greeks and FII/DII history remain UNAVAILABLE and
+    are explicitly labelled in the output rather than fabricated.
 
 Method mirrors backtest_breadth_2y.py: hourly mother-candle breakout signals
 on the index, proxy option P&L = index move % x leverage, SL/target/scale
@@ -57,7 +62,17 @@ from backtest_breadth_2y import (
     generate_signals,
     simulate_trade,
 )
-from soft_observability import rebalance_window
+from soft_observability import (
+    ARB_BASIS_THRESHOLD_PP,
+    ARB_MIN_WEIGHT_COVERAGE,
+    HEDGE_BASIS_RISK_DISPERSION_PCT,
+    HEDGE_HORIZON_DAYS,
+    HEDGE_OTM_PCT,
+    WHIPLASH_ELEVATED_SCORE,
+    WHIPLASH_HIGH_SCORE,
+    estimate_hedge_cost,
+    rebalance_window,
+)
 from constituent_impact import compute_breakout_signals
 
 try:
@@ -554,6 +569,28 @@ def build_enriched_tape(index: str, weights: pd.DataFrame,
     divergence[(day_chg_arr < 0) & (b_arr > 50.0)] = "index_down_breadth_strong"
     divergence[(day_chg_arr < 0) & (b_arr < 50.0)] = "aligned_down"
 
+    # Log-only relative-value / dispersion features (mirror soft_observability
+    # compute_basis_arbitrage and constituent_impact dispersion_pct).
+    dispersion_pct = chg.where(valid).std(axis=1, ddof=0).fillna(0.0) * 100.0
+    basis_arr = (day_chg_arr - ff_move).astype(float)
+    basis_abs = basis_arr.abs()
+    basis_direction = np.full(len(chg), "unknown", dtype=object)
+    finite_basis = np.isfinite(basis_arr.to_numpy(dtype=float))
+    b_vals = basis_arr.to_numpy(dtype=float)
+    b_abs = basis_abs.to_numpy(dtype=float)
+    basis_direction[finite_basis & (b_abs < ARB_BASIS_THRESHOLD_PP / 2.0)] = "aligned"
+    basis_direction[finite_basis & (b_abs >= ARB_BASIS_THRESHOLD_PP / 2.0)
+                    & (b_abs < ARB_BASIS_THRESHOLD_PP)] = np.where(
+        b_vals[finite_basis & (b_abs >= ARB_BASIS_THRESHOLD_PP / 2.0)
+               & (b_abs < ARB_BASIS_THRESHOLD_PP)] > 0, "index_rich", "index_cheap")
+    basis_direction[finite_basis & (b_abs >= ARB_BASIS_THRESHOLD_PP)] = np.where(
+        b_vals[finite_basis & (b_abs >= ARB_BASIS_THRESHOLD_PP)] > 0,
+        "index_rich", "index_cheap")
+    coverage_pct = covered_w * 100.0
+    basis_alert = ((b_abs >= ARB_BASIS_THRESHOLD_PP)
+                   & (coverage_pct.to_numpy(dtype=float) >= ARB_MIN_WEIGHT_COVERAGE)
+                   & finite_basis)
+
     tape = pd.DataFrame({
         "breadth_up_pct": breadth,
         "ff_breadth_pct": ff_breadth,
@@ -577,6 +614,10 @@ def build_enriched_tape(index: str, weights: pd.DataFrame,
         "top_neg_sector_pp": top_neg_sector,
         "index_day_chg_pct": day_chg_arr,
         "breadth_divergence": divergence,
+        "dispersion_pct": dispersion_pct,
+        "basis_pp": basis_arr,
+        "basis_direction": basis_direction,
+        "basis_alert": basis_alert,
         "n_symbols_priced": n_valid,
         "covered_weight_pct": covered_w * 100.0,
     }, index=chg.index)
@@ -825,6 +866,78 @@ def build_signal_table(index: str, start: date, end: date,
 
         # Calendar context.
         row.update(calendar_for_date(ts.date(), cal))
+
+        # Log-only relative-value / insurance-cost / whiplash proxies.
+        # Option OI/PCR/GEX, option-flow bias, real option premiums/greeks and
+        # FII/DII flows have no historical cache -> explicitly labelled
+        # unavailable instead of fabricated.
+        row["fii_dii_flow_data"] = "UNAVAILABLE_BACKTEST"
+        row["option_oi_pcr_gex_data"] = "UNAVAILABLE_BACKTEST"
+        row["option_flow_bias"] = "UNAVAILABLE_BACKTEST"
+        row["hedge_cost_data"] = "VIX_SPOT_BS_PROXY_ONLY"
+        row["basket_hedge_data"] = "PROXY_BREADTH_BASIS_DISPERSION_ONLY"
+        row["constituent_dispersion_pct"] = float(row.get("dispersion_pct", np.nan))
+        try:
+            vix_val = float(row.get("india_vix_close"))
+            if not math.isfinite(vix_val):
+                vix_val = None
+        except (TypeError, ValueError):
+            vix_val = None
+        try:
+            spot_val = float(row["entry_spot"])
+        except (TypeError, ValueError):
+            spot_val = None
+        try:
+            put_proxy = estimate_hedge_cost(
+                index, spot_val, vix_val, side="long",
+                otm_pct=HEDGE_OTM_PCT, horizon_days=HEDGE_HORIZON_DAYS)
+            call_proxy = estimate_hedge_cost(
+                index, spot_val, vix_val, side="short",
+                otm_pct=HEDGE_OTM_PCT, horizon_days=HEDGE_HORIZON_DAYS)
+        except Exception:
+            put_proxy, call_proxy = {}, {}
+        aligned_proxy = put_proxy if side > 0 else call_proxy
+        row["hedge_cost_proxy_pct"] = aligned_proxy.get("hedge_cost_pct")
+        row["hedge_cost_aligned_vs_expected"] = aligned_proxy.get(
+            "hedge_cost_vs_expected")
+        row["put_hedge_cost_proxy_pct"] = put_proxy.get("hedge_cost_pct")
+        row["call_hedge_cost_proxy_pct"] = call_proxy.get("hedge_cost_pct")
+
+        # Whiplash-risk proxy (same weights as compute_whiplash_risk where
+        # historical inputs exist; option-conflict factors remain N/A).
+        wl_score = 0.0
+        if row.get("breadth_divergence") in ("index_up_breadth_weak",
+                                              "index_down_breadth_strong"):
+            wl_score += 25.0
+        if pd.notna(row.get("breadth_gap_pct")) and abs(float(row["breadth_gap_pct"])) >= 10.0:
+            wl_score += 10.0
+        if pd.notna(row.get("basis_pp")) and abs(float(row["basis_pp"])) >= ARB_BASIS_THRESHOLD_PP:
+            wl_score += 10.0
+        if pd.notna(row.get("dispersion_pct")) and float(row["dispersion_pct"]) >= HEDGE_BASIS_RISK_DISPERSION_PCT:
+            wl_score += 10.0
+        if bool(row.get("global_main_conflict")):
+            wl_score += 10.0
+        if vix_val is not None:
+            if vix_val >= 25.0:
+                wl_score += 20.0
+            elif vix_val >= 20.0:
+                wl_score += 15.0
+            elif vix_val < 10.0:
+                wl_score += 5.0
+        if row.get("is_expiry_day"):
+            wl_score += 10.0
+        elif row.get("is_monthly_expiry"):
+            wl_score += 5.0
+        wl_score = max(0.0, min(100.0, wl_score))
+        row["whiplash_proxy_score"] = round(wl_score, 1)
+        row["whiplash_proxy_level"] = (
+            "HIGH" if wl_score >= WHIPLASH_HIGH_SCORE else
+            "ELEVATED" if wl_score >= WHIPLASH_ELEVATED_SCORE else "LOW")
+        row["whiplash_proxy_hedge_tier"] = {
+            "HIGH": "protective_index_option_or_collar_or_stand_aside",
+            "ELEVATED": "half_size_plus_protective_index_option",
+            "LOW": "standard_stop_no_extra_hedge",
+        }[row["whiplash_proxy_level"]]
 
         # Constituent 15m mother-candle breakouts as of the signal bar close.
         row["const_breakout_long_count"] = np.nan
@@ -1132,6 +1245,37 @@ def evaluate_all(df: pd.DataFrame, label: str,
             _bucket(name, col, bins=[-1000, -0.5, 0.5, 1.5, 3.5, 1000],
                     labels=["negative", "0", "1", "2-3", "4+"])
 
+    # P12: relative-value / insurance / whiplash proxies (log-only).
+    print(f"\n  [P12 relative-value/hedge/whiplash] {label}: option OI/PCR/GEX, "
+          f"option-flow bias, real option premiums/greeks and FII/DII flows are "
+          f"UNAVAILABLE in backtest data -> labelled N/A; reporting basis, "
+          f"dispersion, VIX/spot BS insurance-cost and whiplash proxies only.")
+    _bucket("P12 basis pp (index day move - FF basket move)", "basis_pp",
+            bins=[-100, -0.5, -0.25, -0.0001, 0.0001, 0.25, 0.5, 100],
+            labels=["<=-0.5", "-0.5..-0.25", "-0.25..0", "0", "0..0.25",
+                    "0.25..0.5", ">=0.5"])
+    _bucket("P12 constituent dispersion pct", "dispersion_pct")
+    _bucket("P12 hedge cost proxy pct", "hedge_cost_proxy_pct")
+    _bucket("P12 hedge cost vs expected move", "hedge_cost_aligned_vs_expected")
+    _bucket("P12 whiplash proxy score", "whiplash_proxy_score")
+    for col, name in (("basis_direction", "basis direction"),
+                      ("whiplash_proxy_level", "whiplash proxy level")):
+        if col in df.columns:
+            tmp = df.dropna(subset=[col, "r"])
+            if not tmp.empty:
+                g12 = tmp.groupby(col).agg(
+                    n=("r", "size"), wr=("r", lambda x: (x > 0).mean() * 100.0),
+                    avg_r=("r", "mean"), total_r=("r", "sum"),
+                    median_r=("r", "median")).reset_index()
+                print(f"\n  [P12 {name}] {label}:")
+                print(g12.to_string(index=False))
+                for _, r in g12.iterrows():
+                    window.append({"section": f"P12 {name}",
+                                   "bucket": str(r[col]), "n": int(r["n"]),
+                                   "wr_pct": r["wr"], "avg_r": r["avg_r"],
+                                   "total_r": r["total_r"],
+                                   "median_r": r["median_r"]})
+
     # Correlation table
     feature_cols = [
         "breadth_up_pct", "ff_breadth_pct", "breadth_gap_pct",
@@ -1154,6 +1298,10 @@ def evaluate_all(df: pd.DataFrame, label: str,
         "const_breakout_long_count", "const_breakout_short_count",
         "const_breakout_net", "const_breakout_aligned_count",
         "const_breakout_against_count",
+        "dispersion_pct", "basis_pp", "basis_alert",
+        "hedge_cost_proxy_pct", "hedge_cost_aligned_vs_expected",
+        "put_hedge_cost_proxy_pct", "call_hedge_cost_proxy_pct",
+        "whiplash_proxy_score",
     ]
     corr_rows = []
     for c in feature_cols:
@@ -1202,6 +1350,11 @@ def evaluate_all(df: pd.DataFrame, label: str,
         ("enforce monthly expiry-day block", df["is_monthly_expiry"]),
         ("enforce weekly expiry-day block", df["is_expiry_day"]),
         ("block rebalance window", df["rebalance_window"]),
+        ("basis stretch >=0.25pp (proxy)", df["basis_alert"]),
+        ("constituent dispersion >=2.5% (proxy)",
+         df["dispersion_pct"] >= HEDGE_BASIS_RISK_DISPERSION_PCT),
+        ("whiplash proxy HIGH (proxy)",
+         df["whiplash_proxy_level"] == "HIGH"),
     ]
     filt_rows = [evaluate_filter(df, name, mask, n_perm=n_perm)
                  for name, mask in candidates]

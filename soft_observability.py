@@ -38,6 +38,59 @@ NSE_HOME_URL = "https://www.nseindia.com"
 NSE_FII_DII_URL = "https://www.nseindia.com/api/fiidiiTradeReact"
 FLOW_REFRESH_SECONDS = 6 * 3600
 
+# Log-only basket/index relative-value and hedge monitor defaults.
+ARB_BASIS_THRESHOLD_PP = 0.25
+ARB_MIN_WEIGHT_COVERAGE = 80.0
+HEDGE_OTM_PCT = 5.0
+HEDGE_HORIZON_DAYS = 7.0
+HEDGE_BASIS_RISK_DISPERSION_PCT = 2.5
+WHIPLASH_ELEVATED_SCORE = 30.0
+WHIPLASH_HIGH_SCORE = 55.0
+# "Major option movement" thresholds for the log-only basket-hedge review.
+OPTION_MOVE_STRADDLE_PCT = 10.0
+OPTION_MOVE_OI_PCT = 10.0
+OPTION_MOVE_SPOT_PCT = 0.5
+
+
+def _finite_float(value) -> Optional[float]:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def bs_price(spot: float, strike: float, t_years: float, sigma: float,
+             r: float = 0.065, is_call: bool = True) -> Optional[float]:
+    """Black-Scholes European option price (fail-open: None on bad inputs)."""
+    try:
+        spot = float(spot)
+        strike = float(strike)
+        t_years = float(t_years)
+        sigma = float(sigma)
+    except (TypeError, ValueError):
+        return None
+    if (not all(math.isfinite(v) for v in (spot, strike, t_years, sigma))
+            or spot <= 0 or strike <= 0 or sigma <= 0):
+        return None
+    if t_years <= 0:
+        intrinsic = spot - strike if is_call else strike - spot
+        return max(0.0, intrinsic)
+    sqrt_t = math.sqrt(t_years)
+    d1 = ((math.log(spot / strike) + (r + 0.5 * sigma * sigma) * t_years)
+          / (sigma * sqrt_t))
+    d2 = d1 - sigma * sqrt_t
+    disc = math.exp(-r * t_years)
+    if is_call:
+        price = spot * _norm_cdf(d1) - strike * disc * _norm_cdf(d2)
+    else:
+        price = strike * disc * _norm_cdf(-d2) - spot * _norm_cdf(-d1)
+    return max(0.0, float(price))
+
 
 def now_ist() -> datetime:
     return datetime.now(IST).replace(tzinfo=None)
@@ -307,6 +360,18 @@ def compute_option_positioning(rows: Iterable[dict], quotes: dict,
              if vix_pct is not None and math.isfinite(float(vix_pct))
              and float(vix_pct) > 0 else 0.15)
     sigma = max(0.05, min(1.5, sigma))
+    # Nearest listed strike to spot, used for the ATM straddle proxy.
+    valid_strikes: list[float] = []
+    for r in rows:
+        try:
+            s_val = float(r.get("strike"))
+            if math.isfinite(s_val) and s_val > 0:
+                valid_strikes.append(s_val)
+        except (TypeError, ValueError):
+            continue
+    atm_strike = (min(valid_strikes, key=lambda s_val: abs(s_val - spot))
+                  if valid_strikes else None)
+    atm_ltp: dict[str, float] = {}
     call_oi = 0.0
     put_oi = 0.0
     gex = 0.0
@@ -319,17 +384,30 @@ def compute_option_positioning(rows: Iterable[dict], quotes: dict,
             item = _unwrap_quote(quotes.get(sym))
         if not isinstance(item, dict):
             continue
-        oi = _parse_cr(item.get("oi"))
-        if oi is None:
-            oi = _parse_cr(item.get("open_interest"))
-        if oi is None or oi <= 0:
+        typ = str(r.get("instrument_type") or "").upper()
+        if typ not in ("CE", "PE"):
             continue
         try:
             strike = float(r.get("strike"))
             lot = float(r.get("lot_size") or 1)
         except (TypeError, ValueError):
             continue
-        typ = str(r.get("instrument_type") or "").upper()
+        if not math.isfinite(strike) or strike <= 0:
+            continue
+        if atm_strike is not None and abs(strike - atm_strike) < 1e-6:
+            ltp = _parse_cr(item.get("last_price"))
+            if ltp is None or ltp <= 0:
+                bid = _parse_cr(item.get("bid"))
+                ask = _parse_cr(item.get("ask"))
+                if bid is not None and ask is not None and bid > 0 and ask > 0:
+                    ltp = (bid + ask) / 2.0
+            if ltp is not None and ltp > 0 and typ not in atm_ltp:
+                atm_ltp[typ] = float(ltp)
+        oi = _parse_cr(item.get("oi"))
+        if oi is None:
+            oi = _parse_cr(item.get("open_interest"))
+        if oi is None or oi <= 0:
+            continue
         gamma = bs_gamma(spot, strike, t_years, sigma)
         contrib = gamma * oi * lot * spot * spot * 0.01
         if typ == "CE":
@@ -338,11 +416,13 @@ def compute_option_positioning(rows: Iterable[dict], quotes: dict,
         elif typ == "PE":
             put_oi += oi
             gex -= contrib
-        else:
-            continue
         n_quoted += 1
     if n_quoted == 0 or (call_oi <= 0 and put_oi <= 0):
         return None
+    atm_call = atm_ltp.get("CE")
+    atm_put = atm_ltp.get("PE")
+    straddle_pct = (None if atm_call is None or atm_put is None
+                    else (atm_call + atm_put) / spot * 100.0)
     return {
         "pcr_oi": (put_oi / call_oi) if call_oi > 0 else None,
         "call_oi": call_oi,
@@ -353,6 +433,13 @@ def compute_option_positioning(rows: Iterable[dict], quotes: dict,
         "expiry": expiry_date.isoformat(),
         "spot": spot,
         "asof": now_dt.isoformat(sep=" "),
+        "dte_days": round(t_seconds / 86400.0, 3),
+        "atm_strike": round(atm_strike, 2) if atm_strike is not None else None,
+        "atm_call_ltp": round(atm_call, 2) if atm_call is not None else None,
+        "atm_put_ltp": round(atm_put, 2) if atm_put is not None else None,
+        "atm_straddle_pct": (round(straddle_pct, 3)
+                             if straddle_pct is not None else None),
+        "vix_daily_move_pct": round(sigma * 100.0 / math.sqrt(252.0), 3),
     }
 
 
@@ -374,6 +461,18 @@ def format_option_positioning(index: str, pos: dict) -> str:
     if pos.get("n_contracts"):
         parts.append(f"(IV proxy {pos.get('sigma_pct', 0):.1f}%, "
                      f"{pos.get('n_contracts', 0)} contracts)")
+    straddle = _finite_float(pos.get("atm_straddle_pct"))
+    if straddle is not None:
+        parts.append(f"ATM straddle {straddle:.2f}%")
+    if pos.get("option_move_major"):
+        move_bits = []
+        if _finite_float(pos.get("option_straddle_chg_pct")) is not None:
+            move_bits.append(f"straddle {float(pos['option_straddle_chg_pct']):+.1f}%")
+        if _finite_float(pos.get("option_oi_chg_pct")) is not None:
+            move_bits.append(f"OI {float(pos['option_oi_chg_pct']):+.1f}%")
+        if _finite_float(pos.get("option_spot_chg_pct")) is not None:
+            move_bits.append(f"spot {float(pos['option_spot_chg_pct']):+.2f}%")
+        parts.append("MAJOR option move (" + ", ".join(move_bits) + ")")
     return " | ".join(parts)
 
 
@@ -580,3 +679,698 @@ def compute_index_correlation(idx1: str, idx2: str,
         "regime": regime,
         "n_obs": int(len(common_idx)),
     }
+
+
+# --------------------------------------------------------------------------
+# Main option vs constituents: relative-value / hedge / whiplash monitors
+# --------------------------------------------------------------------------
+def classify_option_flow(pos: Optional[dict]) -> str:
+    """Coarse option-flow bias from PCR(OI), GEX proxy and OI build-up."""
+    if not isinstance(pos, dict) or not pos:
+        return "unknown"
+    score = 0.0
+    seen = False
+    pcr = _finite_float(pos.get("pcr_oi"))
+    if pcr is not None:
+        seen = True
+        if pcr <= 0.85:
+            score += 1.0
+        elif pcr <= 0.95:
+            score += 0.4
+        elif pcr >= 1.15:
+            score -= 1.0
+        elif pcr >= 1.05:
+            score -= 0.4
+    gex = _finite_float(pos.get("gex_proxy_cr"))
+    if gex is not None:
+        seen = True
+        score += 0.3 if gex > 0 else (-0.3 if gex < 0 else 0.0)
+    buildup = str(pos.get("oi_buildup") or "").strip().lower()
+    buildup_score = {
+        "long_build_up": 1.0,
+        "short_covering": 0.5,
+        "short_build_up": -1.0,
+        "long_unwinding": -0.5,
+    }
+    if buildup in buildup_score:
+        seen = True
+        score += buildup_score[buildup]
+    if not seen:
+        return "unknown"
+    if score >= 0.5:
+        return "bullish"
+    if score <= -0.5:
+        return "bearish"
+    return "neutral"
+
+
+def compute_option_movement(pos: Optional[dict],
+                            prev: Optional[dict] = None) -> dict:
+    """Measure option-market movement between two positioning snapshots.
+
+    Log-only and fail-open. Uses the ATM straddle premium proxy, OI build-up
+    change, PCR/GEX shifts and spot change because Kite quotes do not expose
+    historical IV/greeks. Marks `option_move_major` when the straddle changes
+    >= 10%, total OI changes >= 10% or spot moves >= 0.5% between snapshots.
+    """
+    try:
+        if not isinstance(pos, dict) or not pos:
+            return {}
+        pcr = _finite_float(pos.get("pcr_oi"))
+        gex = _finite_float(pos.get("gex_proxy_cr"))
+        straddle = _finite_float(pos.get("atm_straddle_pct"))
+        spot = _finite_float(pos.get("spot"))
+        oi_now = _finite_float(pos.get("call_oi"))
+        put_now = _finite_float(pos.get("put_oi"))
+        total_oi = ((oi_now or 0.0) + (put_now or 0.0)
+                    if oi_now is not None or put_now is not None else None)
+
+        straddle_chg = _finite_float(pos.get("option_straddle_chg_pct"))
+        oi_chg = _finite_float(pos.get("option_oi_chg_pct"))
+        if oi_chg is None:
+            oi_chg = _finite_float(pos.get("oi_change_pct"))
+        spot_chg = _finite_float(pos.get("option_spot_chg_pct"))
+        if spot_chg is None:
+            spot_chg = _finite_float(pos.get("spot_change_pct"))
+        prev = prev if isinstance(prev, dict) else {}
+
+        if straddle_chg is None and straddle is not None:
+            prev_straddle = _finite_float(prev.get("atm_straddle_pct"))
+            if prev_straddle and prev_straddle > 0:
+                straddle_chg = (straddle - prev_straddle) / prev_straddle * 100.0
+        if oi_chg is None and total_oi is not None:
+            prev_call = _finite_float(prev.get("call_oi")) or 0.0
+            prev_put = _finite_float(prev.get("put_oi")) or 0.0
+            prev_total = prev_call + prev_put
+            if prev_total > 0:
+                oi_chg = (total_oi - prev_total) / prev_total * 100.0
+        if spot_chg is None and spot is not None and spot > 0:
+            prev_spot = _finite_float(prev.get("spot"))
+            if prev_spot and prev_spot > 0:
+                spot_chg = (spot - prev_spot) / prev_spot * 100.0
+
+        prev_pcr = _finite_float(prev.get("pcr_oi"))
+        prev_gex = _finite_float(prev.get("gex_proxy_cr"))
+        pcr_chg = (pcr - prev_pcr) if pcr is not None and prev_pcr is not None else None
+        gex_chg = (gex - prev_gex) if gex is not None and prev_gex is not None else None
+
+        reasons: list[str] = []
+        if straddle_chg is not None and abs(straddle_chg) >= OPTION_MOVE_STRADDLE_PCT:
+            reasons.append(f"straddle_{'up' if straddle_chg > 0 else 'down'}")
+        if oi_chg is not None and abs(oi_chg) >= OPTION_MOVE_OI_PCT:
+            reasons.append(f"oi_{'up' if oi_chg > 0 else 'down'}")
+        if spot_chg is not None and abs(spot_chg) >= OPTION_MOVE_SPOT_PCT:
+            reasons.append(f"spot_{'up' if spot_chg > 0 else 'down'}")
+
+        if straddle_chg is None:
+            straddle_dir = "unknown"
+        elif straddle_chg >= 2.0:
+            straddle_dir = "expansion"
+        elif straddle_chg <= -2.0:
+            straddle_dir = "contraction"
+        else:
+            straddle_dir = "flat"
+        return {
+            "option_straddle_chg_pct": (round(straddle_chg, 3)
+                                        if straddle_chg is not None else None),
+            "option_oi_chg_pct": (round(oi_chg, 3)
+                                  if oi_chg is not None else None),
+            "option_spot_chg_pct": (round(spot_chg, 3)
+                                    if spot_chg is not None else None),
+            "option_pcr_chg": round(pcr_chg, 3) if pcr_chg is not None else None,
+            "option_gex_chg_cr": round(gex_chg, 1) if gex_chg is not None else None,
+            "option_straddle_direction": straddle_dir,
+            "option_move_major": bool(reasons),
+            "option_move_reasons": ",".join(reasons),
+        }
+    except Exception:
+        return {}
+
+
+def compute_basis_arbitrage(
+    index: str,
+    snap: Optional[dict],
+    pos: Optional[dict] = None,
+    *,
+    index_spot: Optional[float] = None,
+    prev_close: Optional[float] = None,
+    index_day_chg_pct: Optional[float] = None,
+    vix_pct: Optional[float] = None,
+    basis_threshold_pp: float = ARB_BASIS_THRESHOLD_PP,
+) -> Optional[dict]:
+    """Log-only index vs FF-weighted constituent basket relative-value review.
+
+    Compares the live index day move with the free-float-weighted constituent
+    basket move (`ff_move_pct` from the constituent snapshot), reports the
+    basis divergence and checks whether option flow disagrees with the basket.
+    This is an observational relative-value review, NOT an executable
+    arbitrage: index creation/borrow, simultaneous execution and transaction
+    costs are not modelled. Fail-open: returns None when inputs are unusable.
+    """
+    try:
+        if not isinstance(snap, dict) or not snap:
+            return None
+        ff_move = _finite_float(snap.get("ff_move_pct"))
+        if ff_move is None:
+            return None
+        spot = _finite_float(index_spot)
+        prev = _finite_float(prev_close)
+        day_chg = _finite_float(index_day_chg_pct)
+        if day_chg is None and spot is not None and prev is not None and prev > 0:
+            day_chg = (spot - prev) / prev * 100.0
+        basis_pp = (day_chg - ff_move) if day_chg is not None else None
+        coverage = _finite_float(snap.get("weight_coverage"))
+        threshold = float(basis_threshold_pp)
+        basis_alert = bool(
+            basis_pp is not None and abs(basis_pp) >= threshold
+            and (coverage is None or coverage >= ARB_MIN_WEIGHT_COVERAGE))
+        if basis_pp is None:
+            basis_direction = "unknown"
+            opportunity = "none"
+        elif basis_alert and basis_pp > 0:
+            basis_direction = "index_rich"
+            opportunity = "short_index_long_basket_review"
+        elif basis_alert and basis_pp < 0:
+            basis_direction = "index_cheap"
+            opportunity = "long_index_short_basket_review"
+        elif abs(basis_pp) >= threshold / 2.0:
+            basis_direction = "index_rich" if basis_pp > 0 else "index_cheap"
+            opportunity = "none"
+        else:
+            basis_direction = "aligned"
+            opportunity = "none"
+
+        flow = classify_option_flow(pos)
+        breadth = _finite_float(snap.get("breadth_pct"))
+        if flow == "bullish":
+            if ff_move < 0 or (breadth is not None and breadth < 50.0):
+                divergence = "option_bullish_basket_weak"
+            else:
+                divergence = "option_flow_basket_aligned"
+        elif flow == "bearish":
+            if ff_move > 0 or (breadth is not None and breadth > 50.0):
+                divergence = "option_bearish_basket_strong"
+            else:
+                divergence = "option_flow_basket_aligned"
+        else:
+            divergence = "neutral" if flow == "neutral" else "unknown"
+
+        vix = _finite_float(vix_pct)
+        implied_daily = (vix / math.sqrt(252.0)
+                         if vix is not None and vix > 0 else None)
+        straddle = (_finite_float(pos.get("atm_straddle_pct"))
+                    if isinstance(pos, dict) else None)
+        realized_ratio = (abs(ff_move) / implied_daily
+                          if implied_daily and implied_daily > 0 else None)
+        basis_pts = (spot * basis_pp / 100.0
+                     if spot is not None and basis_pp is not None else None)
+        return {
+            "index": index.upper(),
+            "index_spot": round(spot, 2) if spot is not None else None,
+            "index_day_chg_pct": (round(day_chg, 3)
+                                  if day_chg is not None else None),
+            "basket_ff_move_pct": round(ff_move, 3),
+            "basis_pp": round(basis_pp, 3) if basis_pp is not None else None,
+            "basis_pts": round(basis_pts, 2) if basis_pts is not None else None,
+            "basis_threshold_pp": threshold,
+            "basis_direction": basis_direction,
+            "basis_alert": basis_alert,
+            "arb_opportunity": opportunity,
+            "weight_coverage_pct": (round(coverage, 1)
+                                    if coverage is not None else None),
+            "option_flow_bias": flow,
+            "option_vs_basket_divergence": divergence,
+            "option_straddle_pct": (round(straddle, 3)
+                                    if straddle is not None else None),
+            "option_implied_daily_pct": (round(implied_daily, 3)
+                                         if implied_daily is not None else None),
+            "realized_vs_implied_ratio": (round(realized_ratio, 3)
+                                          if realized_ratio is not None else None),
+            "dispersion_pct": (_finite_float(snap.get("dispersion_pct"))
+                               if snap.get("dispersion_pct") is not None
+                               else None),
+            "breadth_pct": (round(breadth, 1)
+                            if breadth is not None else None),
+            "asof": snap.get("asof", ""),
+        }
+    except Exception:
+        return None
+
+
+def estimate_hedge_cost(
+    index: str,
+    spot: Optional[float],
+    vix_pct: Optional[float],
+    *,
+    side: str = "long",
+    otm_pct: float = HEDGE_OTM_PCT,
+    horizon_days: float = HEDGE_HORIZON_DAYS,
+) -> dict:
+    """Black-Scholes insurance cost proxy for a protective index option.
+
+    Uses India VIX / 100 as the flat IV proxy because Kite quotes do not carry
+    option greeks/IV. For a long constituent basket a protective put is
+    estimated; for a short basket a protective call. This is an observational
+    cost proxy only, not a tradeable quote.
+    """
+    try:
+        spot_f = _finite_float(spot)
+        vix_f = _finite_float(vix_pct)
+        if spot_f is None or spot_f <= 0 or vix_f is None or vix_f <= 0:
+            return {}
+        sigma = max(0.05, min(1.5, vix_f / 100.0))
+        t_years = max(float(horizon_days), 1.0) / 365.0
+        side_norm = "long" if str(side).lower().startswith("long") else "short"
+        is_call = side_norm == "short"
+        shift = float(otm_pct) / 100.0
+        strike = spot_f * (1.0 + shift if is_call else 1.0 - shift)
+        premium = bs_price(spot_f, strike, t_years, sigma, is_call=is_call)
+        atm_premium = bs_price(spot_f, spot_f, t_years, sigma,
+                               is_call=is_call)
+        if premium is None or atm_premium is None:
+            return {}
+        cost_pct = premium / spot_f * 100.0
+        atm_cost_pct = atm_premium / spot_f * 100.0
+        expected_move_pct = sigma * math.sqrt(t_years) * 100.0
+        cost_vs_expected = (cost_pct / expected_move_pct
+                            if expected_move_pct > 0 else None)
+        return {
+            "hedge_side": side_norm,
+            "hedge_instrument": "index_call" if is_call else "index_put",
+            "hedge_option_type": "CE" if is_call else "PE",
+            "hedge_strike": round(strike, 2),
+            "hedge_premium_proxy": round(premium, 2),
+            "hedge_cost_pct": round(cost_pct, 3),
+            "atm_hedge_premium_proxy": round(atm_premium, 2),
+            "atm_hedge_cost_pct": round(atm_cost_pct, 3),
+            "hedge_expected_move_pct": round(expected_move_pct, 2),
+            "hedge_cost_vs_expected": (round(cost_vs_expected, 3)
+                                       if cost_vs_expected is not None else None),
+            "hedge_horizon_days": round(float(horizon_days), 2),
+            "hedge_otm_pct": round(float(otm_pct), 2),
+        }
+    except Exception:
+        return {}
+
+
+def evaluate_basket_hedge(
+    index: str,
+    snap: Optional[dict],
+    pos: Optional[dict] = None,
+    arb: Optional[dict] = None,
+    *,
+    spot: Optional[float] = None,
+    vix_pct: Optional[float] = None,
+    horizon_days: float = HEDGE_HORIZON_DAYS,
+    otm_pct: float = HEDGE_OTM_PCT,
+    option_movement: Optional[dict] = None,
+) -> Optional[dict]:
+    """Does a constituent basket + main index option hedge make sense?
+
+    Log-only assessment. A long constituent basket is considered only when
+    option flow is bullish AND both breadth and FF-weighted basket move agree;
+    the protective instrument is a main index put (call for shorts). Verdict
+    also weighs estimated insurance premium against expected move and flags
+    high constituent dispersion as basis risk. Never gates trades.
+    """
+    try:
+        if not isinstance(snap, dict) and not isinstance(arb, dict):
+            return None
+        snap = snap if isinstance(snap, dict) else {}
+        arb = arb if isinstance(arb, dict) else {}
+        flow = arb.get("option_flow_bias") or classify_option_flow(pos)
+        breadth = _finite_float(snap.get("breadth_pct"))
+        ff_move = _finite_float(snap.get("ff_move_pct"))
+        dispersion = _finite_float(snap.get("dispersion_pct"))
+        spot_f = _finite_float(spot)
+        if spot_f is None:
+            spot_f = _finite_float(arb.get("index_spot"))
+        vix_f = _finite_float(vix_pct)
+        pos_d = pos if isinstance(pos, dict) else {}
+        move = option_movement if isinstance(option_movement, dict) else {}
+        if not move:
+            move = {k: pos_d.get(k) for k in (
+                "option_move_major", "option_move_reasons",
+                "option_straddle_chg_pct", "option_oi_chg_pct",
+                "option_spot_chg_pct", "option_straddle_direction")
+                if k in pos_d}
+        move_major = bool(move.get("option_move_major"))
+        move_reasons = str(move.get("option_move_reasons") or "")
+        straddle_chg = _finite_float(move.get("option_straddle_chg_pct"))
+        oi_chg = _finite_float(move.get("option_oi_chg_pct"))
+        straddle_dir = str(move.get("option_straddle_direction") or "unknown")
+
+        if flow == "bullish":
+            option_direction = "long"
+        elif flow == "bearish":
+            option_direction = "short"
+        else:
+            option_direction = "none"
+
+        breadth_confirms = False
+        move_confirms = False
+        if option_direction == "long":
+            breadth_confirms = breadth is not None and breadth >= 50.0
+            move_confirms = ff_move is not None and ff_move > 0.0
+        elif option_direction == "short":
+            breadth_confirms = breadth is not None and breadth <= 50.0
+            move_confirms = ff_move is not None and ff_move < 0.0
+
+        if option_direction == "none":
+            basket_signal = "none"
+        elif breadth_confirms and move_confirms:
+            basket_signal = ("long_constituents" if option_direction == "long"
+                             else "short_constituents")
+        elif breadth_confirms or move_confirms:
+            basket_signal = ("long_constituents_partial_confirm"
+                             if option_direction == "long"
+                             else "short_constituents_partial_confirm")
+        else:
+            basket_signal = ("long_constituents_wait_confirmation"
+                             if option_direction == "long"
+                             else "short_constituents_wait_confirmation")
+
+        actionable = basket_signal in ("long_constituents", "short_constituents")
+        hedge_instrument = ("index_put" if option_direction == "long" else
+                            "index_call" if option_direction == "short" else
+                            "none")
+        hedge_side = option_direction if option_direction != "none" else None
+
+        put_cost = estimate_hedge_cost(index, spot_f, vix_f, side="long",
+                                       otm_pct=otm_pct,
+                                       horizon_days=horizon_days)
+        call_cost = estimate_hedge_cost(index, spot_f, vix_f, side="short",
+                                        otm_pct=otm_pct,
+                                        horizon_days=horizon_days)
+        selected_cost = (put_cost if hedge_side == "long" else
+                         call_cost if hedge_side == "short" else {})
+        cost_pct = selected_cost.get("hedge_cost_pct")
+        cost_vs_expected = selected_cost.get("hedge_cost_vs_expected")
+
+        if dispersion is None:
+            basis_risk = "unknown"
+        elif dispersion >= HEDGE_BASIS_RISK_DISPERSION_PCT:
+            basis_risk = "high"
+        elif dispersion >= 1.5:
+            basis_risk = "moderate"
+        else:
+            basis_risk = "low"
+
+        if not actionable:
+            verdict = ("major_option_move_wait_basket_confirmation"
+                       if move_major else "no_actionable_basket_signal")
+            makes_sense = False
+        elif cost_pct is None:
+            verdict = "candidate_cost_unavailable"
+            makes_sense = False
+        elif basis_risk == "high":
+            verdict = "hedge_basis_risk_high"
+            makes_sense = False
+        elif cost_pct > 1.5:
+            verdict = "hedge_expensive_wait"
+            makes_sense = False
+        elif cost_pct <= 0.75 and (cost_vs_expected is None
+                                   or cost_vs_expected <= 1.0):
+            verdict = ("hedged_basket_makes_sense_on_option_move_proxy"
+                       if move_major else "hedged_basket_makes_sense_proxy")
+            makes_sense = True
+        else:
+            verdict = "hedged_basket_marginal"
+            makes_sense = True
+
+        if actionable:
+            cost_txt = (f"{cost_pct:.2f}%" if cost_pct is not None
+                        else "n/a")
+            move_txt = (f" [option move: {move_reasons or 'major'}]"
+                        if move_major else "")
+            plan = (f"{basket_signal} + {hedge_instrument} "
+                    f"({otm_pct:.0f}% OTM, ~{horizon_days:.0f}d) "
+                    f"cost proxy {cost_txt} of notional; "
+                    f"ratio 1.0x index-equivalent{move_txt}")
+        else:
+            plan = ("major option move but no confirmed constituent-basket "
+                    "signal; monitor only" if move_major else
+                    "no actionable constituent-basket signal; monitor only")
+
+        return {
+            "index": index.upper(),
+            "option_flow_bias": flow,
+            "option_direction": option_direction,
+            "breadth_confirms": bool(breadth_confirms),
+            "move_confirms": bool(move_confirms),
+            "basket_signal": basket_signal,
+            "hedge_instrument": hedge_instrument,
+            "hedge_ratio_proxy": 1.0,
+            "hedge_cost_pct": cost_pct,
+            "hedge_cost_vs_expected": cost_vs_expected,
+            "put_hedge_cost_pct": put_cost.get("hedge_cost_pct"),
+            "put_hedge_strike": put_cost.get("hedge_strike"),
+            "call_hedge_cost_pct": call_cost.get("hedge_cost_pct"),
+            "call_hedge_strike": call_cost.get("hedge_strike"),
+            "hedge_expected_move_pct": selected_cost.get(
+                "hedge_expected_move_pct"),
+            "hedge_horizon_days": round(float(horizon_days), 2),
+            "hedge_otm_pct": round(float(otm_pct), 2),
+            "hedge_verdict": verdict,
+            "hedged_basket_makes_sense": bool(makes_sense),
+            "option_move_major": bool(move_major),
+            "option_move_reasons": move_reasons,
+            "option_straddle_chg_pct": straddle_chg,
+            "option_oi_chg_pct": oi_chg,
+            "option_straddle_direction": straddle_dir,
+            "basis_risk": basis_risk,
+            "basis_risk_dispersion_pct": (round(dispersion, 3)
+                                          if dispersion is not None else None),
+            "hedge_plan": plan,
+        }
+    except Exception:
+        return None
+
+
+def compute_whiplash_risk(
+    index: str,
+    *,
+    snap: Optional[dict] = None,
+    pos: Optional[dict] = None,
+    arb: Optional[dict] = None,
+    gap: Optional[dict] = None,
+    global_bias: str = "NEUTRAL",
+    vix_pct: Optional[float] = None,
+    expiry: Optional[dict] = None,
+    idx_corr: Optional[dict] = None,
+    hedge: Optional[dict] = None,
+) -> Optional[dict]:
+    """Log-only whiplash-risk score and hedge/insurance suggestions.
+
+    Combines breadth/price divergence, EW-vs-FF breadth, index-vs-basket
+    basis, constituent dispersion, gap-fade behaviour, option-flow conflict,
+    global-bias conflict, VIX stress, expiry pin risk and index correlation
+    breakdown. Never blocks entries or exits.
+    """
+    try:
+        snap = snap if isinstance(snap, dict) else {}
+        arb = arb if isinstance(arb, dict) else {}
+        gap = gap if isinstance(gap, dict) else {}
+        expiry = expiry if isinstance(expiry, dict) else {}
+        score = 0.0
+        factors: list[str] = []
+
+        def add(points: float, label: str) -> None:
+            nonlocal score
+            score += float(points)
+            factors.append(f"{label}+{points:g}")
+
+        index_chg = _finite_float(arb.get("index_day_chg_pct"))
+        breadth = _finite_float(snap.get("breadth_pct"))
+        if index_chg is not None and breadth is not None:
+            if (index_chg > 0 and breadth < 50.0) or (
+                    index_chg < 0 and breadth > 50.0):
+                add(25.0, "breadth_divergence")
+        breadth_gap = _finite_float(snap.get("breadth_gap_pct"))
+        if breadth_gap is not None and abs(breadth_gap) >= 10.0:
+            add(10.0, "ew_ff_breadth_divergence")
+        basis_pp = _finite_float(arb.get("basis_pp"))
+        if basis_pp is not None and abs(basis_pp) >= ARB_BASIS_THRESHOLD_PP:
+            add(10.0, "index_basket_basis_stretch")
+        dispersion = _finite_float(snap.get("dispersion_pct"))
+        if dispersion is not None and dispersion >= HEDGE_BASIS_RISK_DISPERSION_PCT:
+            add(10.0, "high_constituent_dispersion")
+
+        gap_pct = _finite_float(gap.get("gap_pct"))
+        gap_dir = str(gap.get("gap_dir") or "").lower()
+        if gap_pct is not None:
+            if abs(gap_pct) >= 1.0:
+                add(10.0, "large_gap")
+            if index_chg is not None and (
+                    (gap_dir == "up" and index_chg < 0) or
+                    (gap_dir == "down" and index_chg > 0)):
+                add(15.0, "gap_fade")
+
+        flow = arb.get("option_flow_bias") or classify_option_flow(pos)
+        option_conflict = False
+        if index_chg is not None:
+            if flow == "bearish" and index_chg > 0:
+                option_conflict = True
+            elif flow == "bullish" and index_chg < 0:
+                option_conflict = True
+        if option_conflict:
+            add(15.0, "option_flow_conflict")
+
+        gb = str(global_bias or "NEUTRAL").upper()
+        global_conflict = False
+        if index_chg is not None:
+            if (gb == "BULLISH" and index_chg < 0) or (
+                    gb == "BEARISH" and index_chg > 0):
+                global_conflict = True
+        if global_conflict:
+            add(10.0, "global_conflict")
+
+        vix = _finite_float(vix_pct)
+        if vix is not None:
+            if vix >= 25.0:
+                add(20.0, "vix_stress")
+            elif vix >= 20.0:
+                add(15.0, "vix_elevated")
+            elif vix < 10.0:
+                add(5.0, "vix_very_low")
+
+        if expiry.get("is_expiry_day"):
+            add(10.0, "expiry_day_pin_risk")
+        elif expiry.get("is_monthly_expiry"):
+            add(5.0, "monthly_expiry_pin_risk")
+        if isinstance(idx_corr, dict) and idx_corr.get("regime") == "diverged":
+            add(10.0, "index_correlation_breakdown")
+        pos_d = pos if isinstance(pos, dict) else {}
+        if pos_d.get("option_move_major"):
+            add(5.0, "major_option_move")
+
+        hedge_d = hedge if isinstance(hedge, dict) else {}
+        insurance_cost = _finite_float(hedge_d.get("hedge_cost_pct"))
+        put_insurance = _finite_float(hedge_d.get("put_hedge_cost_pct"))
+        call_insurance = _finite_float(hedge_d.get("call_hedge_cost_pct"))
+
+        score = max(0.0, min(100.0, score))
+        if score >= WHIPLASH_HIGH_SCORE:
+            level = "HIGH"
+        elif score >= WHIPLASH_ELEVATED_SCORE:
+            level = "ELEVATED"
+        else:
+            level = "LOW"
+
+        actions: list[str] = []
+        factor_names = {f.rsplit("+", 1)[0] for f in factors}
+        if level == "HIGH":
+            actions.extend(["reduce_size_50pct", "protective_index_option",
+                            "collar_or_stand_aside", "avoid_chasing_breakout"])
+        elif level == "ELEVATED":
+            actions.extend(["half_size", "wait_for_breadth_confirmation",
+                            "protect_with_index_option", "use_time_stop"])
+        else:
+            actions.append("standard_stop")
+        if "gap_fade" in factor_names:
+            actions.append("avoid_gap_chase")
+        if "large_gap" in factor_names:
+            actions.append("wait_for_gap_stabilisation")
+        if expiry.get("is_expiry_day") or expiry.get("is_monthly_expiry"):
+            actions.append("avoid_expiry_pin")
+        if "high_constituent_dispersion" in factor_names:
+            actions.append("index_option_preferred_over_single_names")
+        if option_conflict:
+            actions.append("avoid_fighting_option_flow")
+        if "breadth_divergence" in factor_names:
+            actions.append("demand_breadth_confirmation")
+        if global_conflict:
+            actions.append("respect_global_bias_conflict")
+        if "vix_stress" in factor_names:
+            actions.append("reduce_risk_into_high_vol")
+        if "major_option_move" in factor_names:
+            actions.append("avoid_chasing_option_led_move")
+        actions = list(dict.fromkeys(actions))
+
+        cost_txt = (f" Insurance cost proxy {insurance_cost:.2f}%."
+                    if insurance_cost is not None else "")
+        if level == "HIGH":
+            hedge_tier = "protective_index_option_or_collar_or_stand_aside"
+            summary = (f"HIGH whiplash risk ({score:.0f}/100): prefer protective "
+                       f"index option/collar or stand aside; avoid fresh breakout "
+                       f"chases.{cost_txt}")
+        elif level == "ELEVATED":
+            hedge_tier = "half_size_plus_protective_index_option"
+            summary = (f"ELEVATED whiplash risk ({score:.0f}/100): half size, "
+                       f"protect with index option, wait for breadth "
+                       f"confirmation.{cost_txt}")
+        else:
+            hedge_tier = "standard_stop_no_extra_hedge"
+            summary = (f"LOW whiplash risk ({score:.0f}/100): standard stop, "
+                       f"no extra insurance required.{cost_txt}")
+        return {
+            "index": index.upper(),
+            "whiplash_score": round(score, 1),
+            "whiplash_level": level,
+            "whiplash_factors": factors,
+            "whiplash_actions": actions,
+            "hedge_tier": hedge_tier,
+            "insurance_summary": summary,
+            "insurance_cost_pct": insurance_cost,
+            "put_insurance_cost_pct": put_insurance,
+            "call_insurance_cost_pct": call_insurance,
+            "option_flow_bias": flow,
+            "asof": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+    except Exception:
+        return None
+
+
+def _fmt_opt(value, fmt: str, suffix: str = "") -> str:
+    val = _finite_float(value)
+    return "n/a" if val is None else f"{val:{fmt}}{suffix}"
+
+
+def format_basis_arbitrage(index: str, arb: Optional[dict]) -> str:
+    if not isinstance(arb, dict) or not arb:
+        return f"[ARB] {index} relative-value review unavailable"
+    return (
+        f"[ARB] {index} | index {_fmt_opt(arb.get('index_day_chg_pct'), '+.2f', '%')} "
+        f"vs FF basket {_fmt_opt(arb.get('basket_ff_move_pct'), '+.2f', '%')} | "
+        f"basis {_fmt_opt(arb.get('basis_pp'), '+.2f', 'pp')} "
+        f"({arb.get('basis_direction', 'n/a')}) | "
+        f"review {arb.get('arb_opportunity', 'none')} | "
+        f"flow {arb.get('option_flow_bias', 'unknown')} | "
+        f"option-vs-basket {arb.get('option_vs_basket_divergence', 'n/a')} | "
+        f"straddle {_fmt_opt(arb.get('option_straddle_pct'), '.2f', '%')} | "
+        f"realized/implied {_fmt_opt(arb.get('realized_vs_implied_ratio'), '.2f', 'x')} | "
+        f"dispersion {_fmt_opt(arb.get('dispersion_pct'), '.2f', '%')}"
+    )
+
+
+def format_basket_hedge(index: str, hedge: Optional[dict]) -> str:
+    if not isinstance(hedge, dict) or not hedge:
+        return f"[HEDGE] {index} basket/insurance review unavailable"
+    move = ("major(" + (hedge.get("option_move_reasons") or "move") + ")"
+            if hedge.get("option_move_major") else "normal")
+    return (
+        f"[HEDGE] {index} | flow {hedge.get('option_flow_bias', 'unknown')} | "
+        f"option move {move} | "
+        f"basket {hedge.get('basket_signal', 'none')} | "
+        f"hedge {hedge.get('hedge_instrument', 'none')} "
+        f"cost {_fmt_opt(hedge.get('hedge_cost_pct'), '.3f', '%')} "
+        f"({_fmt_opt(hedge.get('hedge_cost_vs_expected'), '.3f', 'x exp move')}) | "
+        f"verdict {hedge.get('hedge_verdict', 'n/a')} | "
+        f"basis risk {hedge.get('basis_risk', 'n/a')} "
+        f"(disp {_fmt_opt(hedge.get('basis_risk_dispersion_pct'), '.2f', '%')}) | "
+        f"ratio {_fmt_opt(hedge.get('hedge_ratio_proxy'), '.1f', 'x')}"
+    )
+
+
+def format_whiplash(index: str, whip: Optional[dict]) -> str:
+    if not isinstance(whip, dict) or not whip:
+        return f"[WHIPLASH] {index} risk monitor unavailable"
+    factors = ",".join(whip.get("whiplash_factors") or []) or "none"
+    actions = ",".join(whip.get("whiplash_actions") or []) or "none"
+    cost = whip.get("insurance_cost_pct")
+    cost_txt = f" | insurance cost {float(cost):.3f}%" if cost is not None else ""
+    return (
+        f"[WHIPLASH] {index} | score {whip.get('whiplash_score', 0):.0f}/100 "
+        f"{whip.get('whiplash_level', 'LOW')} | factors={factors} | "
+        f"actions={actions}{cost_txt}"
+    )

@@ -371,6 +371,16 @@ def compute_index_impact(index: str, changes: pd.DataFrame,
     # restores it to the scale of the full index.
     ff_move_pct = float(merged["impact_pp"].sum() / covered_w) if covered_w > 0 else 0.0
     breadth_pct = up / n_valid * 100.0
+    down = int((merged["chg_pct"] < 0).sum())
+    flat = int((merged["chg_pct"] == 0).sum())
+    chg_vals = merged["chg_pct"].astype(float)
+    try:
+        disp = float(chg_vals.std(ddof=0)) if n_valid > 1 else 0.0
+        dispersion_pct = disp if math.isfinite(disp) else 0.0
+    except Exception:
+        dispersion_pct = 0.0
+    median_chg_pct = float(chg_vals.median())
+    avg_abs_chg_pct = float(chg_vals.abs().mean())
 
     # Equal-weighted vs free-float-weighted breadth (soft observability).
     up_weight = float(merged.loc[merged["chg_pct"] > 0, "weight"].sum())
@@ -439,6 +449,12 @@ def compute_index_impact(index: str, changes: pd.DataFrame,
         "weight_coverage": (covered_w / total_w * 100.0) if total_w > 0 else 0.0,
         "breadth_pct": breadth_pct,
         "n_up": up,
+        "n_down": down,
+        "n_flat": flat,
+        "adv_dec_ratio": (up / down) if down > 0 else None,
+        "dispersion_pct": dispersion_pct,
+        "median_chg_pct": median_chg_pct,
+        "avg_abs_chg_pct": avg_abs_chg_pct,
         "ff_move_pct": ff_move_pct,
         "ff_breadth_pct": ff_breadth_pct,
         "breadth_gap_pct": breadth_gap_pct,
@@ -824,6 +840,10 @@ def format_constituent_detail(snap: dict) -> str:
         parts.append(
             f"EW breadth {snap.get('breadth_pct', 0.0):.1f}% vs FF breadth "
             f"{ff_breadth:.1f}% (gap {gap:+.1f}pp)")
+    if snap.get("dispersion_pct") is not None:
+        parts.append(
+            f"dispersion {snap.get('dispersion_pct', 0.0):.2f}% "
+            f"(median {snap.get('median_chg_pct', 0.0):+.2f}%)")
     ex_b = snap.get("breadth_ex_top5_pct")
     ex_ff = snap.get("ff_move_ex_top5_pct")
     if ex_b is not None:

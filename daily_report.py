@@ -168,6 +168,12 @@ def expE_soft_analysis(signal_csv: Path, trade_csv: Path,
         "gap_vs_outcome": {},
         "oi_buildup_vs_outcome": {},
         "const_breakout_vs_outcome": {},
+        "basis_vs_outcome": {},
+        "arb_opportunity_vs_outcome": {},
+        "option_flow_vs_outcome": {},
+        "hedge_verdict_vs_outcome": {},
+        "whiplash_vs_outcome": {},
+        "option_move_vs_outcome": {},
     }
 
     sig = _read_csv(signal_csv)
@@ -191,6 +197,16 @@ def expE_soft_analysis(signal_csv: Path, trade_csv: Path,
         "ff_breadth_pct", "breadth_gap_pct",
         "breadth_ex_top5_pct", "global_asia_bias",
         "india_vix", "adx", "body_ratio",
+        "constituent_dispersion_pct", "option_straddle_pct",
+        "option_straddle_chg_pct", "option_oi_chg_pct",
+        "option_spot_chg_pct", "option_move_major",
+        "arb_basis_pp", "arb_basis_direction", "arb_basis_alert",
+        "arb_opportunity", "option_flow_bias",
+        "option_vs_basket_divergence", "basket_signal",
+        "hedge_instrument", "hedge_cost_pct", "hedge_verdict",
+        "hedged_basket_makes_sense", "hedge_basis_risk",
+        "whiplash_score", "whiplash_level", "hedge_tier",
+        "insurance_cost_pct",
     ]
     present = [c for c in soft_cols if c in cols]
     result["signals_with_soft"] = len(sig)
@@ -233,7 +249,54 @@ def expE_soft_analysis(signal_csv: Path, trade_csv: Path,
                 cb = merged.groupby("net_breakout")["net_r_num"].agg(["count", "mean", "sum"])
                 result["const_breakout_vs_outcome"] = cb.to_dict()
 
+            def _group_vs_outcome(col: str) -> dict:
+                if col not in merged.columns:
+                    return {}
+                g = merged.dropna(subset=[col]).groupby(col)["net_r"].agg(
+                    ["count", "mean", "sum"])
+                return g.to_dict() if not g.empty else {}
+
+            # New log-only relative-value / basket-hedge / whiplash features.
+            result["basis_vs_outcome"] = _group_vs_outcome("arb_basis_direction")
+            result["arb_opportunity_vs_outcome"] = _group_vs_outcome(
+                "arb_opportunity")
+            result["option_flow_vs_outcome"] = _group_vs_outcome(
+                "option_flow_bias")
+            result["hedge_verdict_vs_outcome"] = _group_vs_outcome(
+                "hedge_verdict")
+            result["whiplash_vs_outcome"] = _group_vs_outcome(
+                "whiplash_level")
+            result["option_move_vs_outcome"] = _group_vs_outcome(
+                "option_move_major")
+
     return result
+
+
+def _print_group_vs_outcome(line, title: str, table: dict) -> None:
+    if not table or "count" not in table:
+        return
+    line(f"  {title}:")
+    for key in table.get("count", {}):
+        n = table["count"][key]
+        mean_r = table["mean"].get(key)
+        sum_r = table["sum"].get(key)
+        mean_txt = "n/a" if mean_r is None or pd.isna(mean_r) else f"{mean_r:+.2f}"
+        sum_txt = "n/a" if sum_r is None or pd.isna(sum_r) else f"{sum_r:+.2f}"
+        line(f"    {key}: n={n}, avg R={mean_txt}, sum R={sum_txt}")
+    line("")
+
+
+def _daily_soft_snapshot(target_date: date) -> Optional[pd.Series]:
+    """Latest expE daily.csv row for target_date, or None."""
+    path = BASE / "live_paper_trade_log_expE_daily.csv"
+    daily = _read_csv(path)
+    if daily is None or daily.empty or "day" not in daily.columns:
+        return None
+    day_str = target_date.isoformat()
+    rows = daily[daily["day"].astype(str) == day_str]
+    if rows.empty:
+        return None
+    return rows.iloc[-1]
 
 
 def fmt_money(x: Optional[float]) -> str:
@@ -385,6 +448,68 @@ def build_report(target_date: date) -> str:
             line(f"    net_breakout={nb}: n={n}, avg R={mean_r:+.2f}, sum R={sum_r:+.2f}")
     line("")
 
+    _print_group_vs_outcome(line, "Index-vs-basket basis direction vs outcome",
+                            soft["basis_vs_outcome"])
+    _print_group_vs_outcome(line, "Arbitrage/basis review label vs outcome",
+                            soft["arb_opportunity_vs_outcome"])
+    _print_group_vs_outcome(line, "Option-flow bias vs outcome",
+                            soft["option_flow_vs_outcome"])
+    _print_group_vs_outcome(line, "Basket + main-option hedge verdict vs outcome",
+                            soft["hedge_verdict_vs_outcome"])
+    _print_group_vs_outcome(line, "Major option movement flag vs outcome",
+                            soft["option_move_vs_outcome"])
+    _print_group_vs_outcome(line, "Whiplash risk level vs outcome",
+                            soft["whiplash_vs_outcome"])
+
+    # Daily snapshot of the log-only relative-value / hedge / whiplash monitor.
+    daily_soft = _daily_soft_snapshot(target_date)
+    if daily_soft is not None:
+        snapshot_lines = []
+        for idx_key in ("nifty", "banknifty"):
+            prefix = f"soft_{idx_key}_"
+            cols = [c for c in daily_soft.index
+                    if c.startswith(prefix) and any(
+                        c.endswith(ship) for ship in (
+                            "_basis_pp", "_basis_direction", "_basis_alert",
+                            "_arb_opportunity", "_option_flow_bias",
+                            "_option_vs_basket_divergence", "_option_move_major",
+                            "_option_straddle_pct", "_option_straddle_chg_pct",
+                            "_option_oi_chg_pct", "_basket_signal",
+                            "_hedge_instrument", "_hedge_verdict",
+                            "_hedge_cost_pct", "_hedged_basket_makes_sense",
+                            "_hedge_basis_risk", "_whiplash_level",
+                            "_whiplash_score", "_hedge_tier",
+                            "_insurance_cost_pct", "_dispersion_pct"))]
+            # Keep only the most informative subset (avoid duplicate suffixes
+            # such as dispersion_pct matching both _dispersion_pct and
+            # _basis_risk_dispersion_pct).
+            seen_suffix = set()
+            filtered = []
+            for c in cols:
+                suffix = c[len(prefix):]
+                if suffix not in seen_suffix:
+                    seen_suffix.add(suffix)
+                    filtered.append(c)
+            cols = filtered
+
+            def _fmt_val(v):
+                if v is None or (isinstance(v, float) and pd.isna(v)):
+                    return "n/a"
+                if isinstance(v, float):
+                    return f"{v:.3f}".rstrip("0").rstrip(".")
+                return str(v)
+
+            if cols:
+                snapshot_lines.append(
+                    f"    {idx_key.upper()}: " + ", ".join(
+                        f"{c[len(prefix):]}={_fmt_val(daily_soft[c])}"
+                        for c in cols))
+        if snapshot_lines:
+            line("  Daily soft snapshot (expE_daily.csv):")
+            for row_line in snapshot_lines:
+                line(row_line)
+            line("")
+
     # ---- Insights ----
     line("-" * 72)
     line("4. INSIGHTS")
@@ -462,6 +587,19 @@ def build_report(target_date: date) -> str:
                         "confirmation appears to add signal."
                     )
 
+    # New soft relative-value / hedge / whiplash monitors.
+    for title, table in (
+            ("Basis", soft["basis_vs_outcome"]),
+            ("Hedge verdict", soft["hedge_verdict_vs_outcome"]),
+            ("Whiplash level", soft["whiplash_vs_outcome"]),
+            ("Major option move", soft["option_move_vs_outcome"])):
+        for key, mean_r in (table.get("mean", {}) if table else {}).items():
+            if mean_r is not None and not pd.isna(mean_r):
+                insights.append(
+                    f"- {title} {key}: {table['count'][key]} trade(s), "
+                    f"avg {mean_r:+.2f}R (log-only monitor; sample building)."
+                )
+
     if not insights:
         insights.append("- No statistically meaningful patterns detected today (sample too small).")
 
@@ -485,6 +623,10 @@ def build_report(target_date: date) -> str:
     line("     are currently unavailable for backtesting.")
     line("  7. Add friction (slippage ~0.03R/trade) to the backtest proxy so live exits can be")
     line("     validated against simulated results.")
+    line("  8. Track the new log-only arbitrage/basis, basket+option-hedge and whiplash/insurance")
+    line("     fields across 20-30 trading days; keep them log-only until statistically validated.")
+    line("  9. Compare option-expiry/major-move days with basket-hedge verdicts to decide whether")
+    line("     constituent baskets plus index-option hedges deserve a paper-only shadow arm.")
     line("")
 
     line("=" * 72)

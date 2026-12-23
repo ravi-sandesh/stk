@@ -114,13 +114,20 @@ from constituent_impact import (fetch_constituent_impacts,
                                  format_constituent_impact,
                                  format_constituent_detail,
                                  fetch_constituent_breakouts)
-from soft_observability import (compute_gap_from_prev_close,
+from soft_observability import (compute_basis_arbitrage,
+                                compute_gap_from_prev_close,
                                 compute_index_correlation,
+                                compute_option_movement,
                                 compute_option_positioning,
+                                compute_whiplash_risk,
+                                evaluate_basket_hedge,
                                 expiry_calendar,
                                 fetch_fii_dii_flows,
+                                format_basis_arbitrage,
+                                format_basket_hedge,
                                 format_flows,
                                 format_option_positioning,
+                                format_whiplash,
                                 rebalance_window)
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -1234,6 +1241,9 @@ class LivePaperTrader:
             i: None for i in self.indices
         }
         self.soft_latest: dict[str, dict] = {i: {} for i in self.indices}
+        self.arbitrage_latest: dict[str, dict] = {i: {} for i in self.indices}
+        self.basket_hedge_latest: dict[str, dict] = {i: {} for i in self.indices}
+        self.whiplash_latest: dict[str, dict] = {i: {} for i in self.indices}
         self.option_positioning: dict[str, dict] = {}
         self._last_option_positioning_fetch: Optional[datetime] = None
         # OI history for build-up type classification (log-only, soft),
@@ -1887,7 +1897,7 @@ class LivePaperTrader:
                 pos = None
             if pos is None:
                 continue
-            self.option_positioning[index] = pos
+            prev_pos = self.option_positioning.get(index)
             # OI build-up type (log-only, soft): compares current OI vs previous
             # and spot change to classify market structure.
             prev = self.oi_history.get(index)
@@ -1913,6 +1923,13 @@ class LivePaperTrader:
                     pos["spot_change_pct"] = round(spot_change_pct, 2)
                 except Exception:
                     pass
+            # Option-market movement vs previous snapshot (log-only, soft):
+            # straddle premium proxy, OI build-up, PCR/GEX shift and spot move.
+            try:
+                pos.update(compute_option_movement(pos, prev_pos))
+            except Exception as exc:
+                logging.debug("Option movement failed for %s: %s", index, exc)
+            self.option_positioning[index] = pos
             self.oi_history[index] = {
                 "call_oi": pos.get("call_oi"),
                 "put_oi": pos.get("put_oi"),
@@ -1971,6 +1988,81 @@ class LivePaperTrader:
             out.update({"rebalance_window": False, "rebalance_phase": "",
                         "rebalance_days": None, "rebalance_date": ""})
         return out
+
+    def _update_hedge_analysis(
+        self,
+        index: str,
+        *,
+        spot: Optional[float] = None,
+        index_day_chg_pct: Optional[float] = None,
+        gap: Optional[dict] = None,
+        log: bool = False,
+    ) -> dict:
+        """Refresh log-only arbitrage / basket-hedge / whiplash analysis.
+
+        Fail-open and observational: updates in-memory snapshots for CSV/log
+        columns and never gates or changes any entry/exit decision.
+        """
+        if not getattr(self.cfg, "soft_observability", False):
+            return {}
+        try:
+            snap = self.constituent_impact_snapshots.get(index)
+            pos = self.option_positioning.get(index)
+            if spot is None:
+                spot = self.last_spot_price.get(index)
+            if gap is None:
+                gap = compute_gap_from_prev_close(
+                    index,
+                    daily=self._daily_closes_cache.get(index),
+                    today_open=self._today_open.get(index),
+                    prev_close=self._prev_close.get(index),
+                )
+            arb = compute_basis_arbitrage(
+                index, snap, pos=pos,
+                index_spot=spot,
+                prev_close=self._prev_close.get(index),
+                index_day_chg_pct=index_day_chg_pct,
+                vix_pct=self.india_vix,
+            )
+            hedge = evaluate_basket_hedge(
+                index, snap, pos=pos, arb=arb,
+                spot=spot, vix_pct=self.india_vix,
+            )
+            corr = None
+            try:
+                other = "BANKNIFTY" if index.upper() == "NIFTY" else "NIFTY"
+                corr = compute_index_correlation(index, other)
+            except Exception:
+                corr = None
+            cal = self._calendar_context(index)
+            whip = compute_whiplash_risk(
+                index, snap=snap, pos=pos, arb=arb, gap=gap,
+                global_bias=self.global_index_bias,
+                vix_pct=self.india_vix, expiry=cal, idx_corr=corr,
+                hedge=hedge,
+            )
+            self.arbitrage_latest[index] = arb or {}
+            self.basket_hedge_latest[index] = hedge or {}
+            self.whiplash_latest[index] = whip or {}
+            if log:
+                if arb:
+                    logging.info(format_basis_arbitrage(index, arb))
+                if hedge:
+                    logging.info(format_basket_hedge(index, hedge))
+                if whip and (whip.get("whiplash_level") != "LOW"
+                             or float(whip.get("whiplash_score") or 0.0)
+                             >= 15.0):
+                    logging.info(format_whiplash(index, whip))
+                elif whip:
+                    logging.debug(format_whiplash(index, whip))
+            return {
+                "arb": arb, "hedge": hedge, "whiplash": whip,
+                "gap": gap, "corr": corr,
+            }
+        except Exception as exc:
+            logging.debug("Hedge/whiplash analysis failed for %s: %s",
+                          index, exc)
+            return {}
 
     def _record_soft_candle(self, index: str, curr: pd.Series, prev: pd.Series,
                             df: pd.DataFrame, candle_start: datetime) -> None:
@@ -2034,6 +2126,10 @@ class LivePaperTrader:
             if snap is not None and snap.get("breadth_weight_divergence"):
                 latest["alerts"].append("ew_ff_breadth_divergence")
             self.soft_latest[index] = latest
+            # Log-only relative-value / basket-hedge / whiplash monitor.
+            self._update_hedge_analysis(
+                index, spot=float(curr["close"]),
+                index_day_chg_pct=index_chg, log=True)
             if latest["alerts"]:
                 logging.info(
                     "[SOFT] %s %s close %s | breadth %s | EW/FF gap %s | "
@@ -2059,6 +2155,7 @@ class LivePaperTrader:
         try:
             snap = self.constituent_impact_snapshots.get(index)
             latest = self.soft_latest.get(index, {})
+            alerts = list(latest.get("alerts") or [])
             out.update({
                 "breadth_divergence": latest.get("breadth_divergence") or "",
                 "index_day_chg_pct": latest.get("index_day_chg_pct"),
@@ -2073,6 +2170,8 @@ class LivePaperTrader:
                         "breadth_weight_divergence"),
                     "breadth_ex_top5_pct": snap.get("breadth_ex_top5_pct"),
                     "ff_move_ex_top5_pct": snap.get("ff_move_ex_top5_pct"),
+                    "constituent_dispersion_pct": snap.get("dispersion_pct"),
+                    "weight_coverage_pct": snap.get("weight_coverage"),
                     "top5_weight_pct": snap.get("top5_weight_pct"),
                     "top5_impact_pp": snap.get("top5_impact_pp"),
                     "rest_impact_pp": snap.get("rest_impact_pp"),
@@ -2122,9 +2221,90 @@ class LivePaperTrader:
                     "oi_buildup": pos.get("oi_buildup"),
                     "oi_change_pct": pos.get("oi_change_pct"),
                     "spot_change_pct": pos.get("spot_change_pct"),
+                    "option_straddle_pct": pos.get("atm_straddle_pct"),
+                    "option_straddle_chg_pct": pos.get("option_straddle_chg_pct"),
+                    "option_oi_chg_pct": pos.get("option_oi_chg_pct"),
+                    "option_spot_chg_pct": pos.get("option_spot_chg_pct"),
+                    "option_straddle_direction": pos.get(
+                        "option_straddle_direction"),
+                    "option_move_major": pos.get("option_move_major"),
+                    "option_move_reasons": pos.get("option_move_reasons"),
                 })
                 if pos.get("oi_buildup"):
                     alerts.append(f"oi_buildup_{pos.get('oi_buildup')}")
+                if pos.get("option_move_major"):
+                    alerts.append("option_move_major")
+            arb = self.arbitrage_latest.get(index) or {}
+            if arb:
+                out.update({
+                    "arb_basis_pp": arb.get("basis_pp"),
+                    "arb_basis_pts": arb.get("basis_pts"),
+                    "arb_basis_direction": arb.get("basis_direction"),
+                    "arb_basis_alert": arb.get("basis_alert"),
+                    "arb_opportunity": arb.get("arb_opportunity"),
+                    "arb_basket_ff_move_pct": arb.get("basket_ff_move_pct"),
+                    "arb_weight_coverage_pct": arb.get("weight_coverage_pct"),
+                    "option_flow_bias": arb.get("option_flow_bias"),
+                    "option_vs_basket_divergence": arb.get(
+                        "option_vs_basket_divergence"),
+                    "option_straddle_pct": arb.get("option_straddle_pct"),
+                    "option_implied_daily_pct": arb.get(
+                        "option_implied_daily_pct"),
+                    "realized_vs_implied_ratio": arb.get(
+                        "realized_vs_implied_ratio"),
+                })
+                if arb.get("basis_alert"):
+                    alerts.append(f"basis_{arb.get('basis_direction')}")
+                div = arb.get("option_vs_basket_divergence")
+                if div in ("option_bullish_basket_weak",
+                           "option_bearish_basket_strong"):
+                    alerts.append(div)
+            hedge = self.basket_hedge_latest.get(index) or {}
+            if hedge:
+                out.update({
+                    "basket_signal": hedge.get("basket_signal"),
+                    "hedge_instrument": hedge.get("hedge_instrument"),
+                    "hedge_ratio_proxy": hedge.get("hedge_ratio_proxy"),
+                    "hedge_cost_pct": hedge.get("hedge_cost_pct"),
+                    "hedge_cost_vs_expected": hedge.get(
+                        "hedge_cost_vs_expected"),
+                    "put_hedge_cost_pct": hedge.get("put_hedge_cost_pct"),
+                    "call_hedge_cost_pct": hedge.get("call_hedge_cost_pct"),
+                    "hedge_verdict": hedge.get("hedge_verdict"),
+                    "hedged_basket_makes_sense": hedge.get(
+                        "hedged_basket_makes_sense"),
+                    "hedge_basis_risk": hedge.get("basis_risk"),
+                    "hedge_basis_risk_dispersion_pct": hedge.get(
+                        "basis_risk_dispersion_pct"),
+                    "hedge_plan": hedge.get("hedge_plan"),
+                    "hedge_option_move_major": hedge.get("option_move_major"),
+                    "hedge_option_move_reasons": hedge.get(
+                        "option_move_reasons"),
+                })
+                if hedge.get("hedged_basket_makes_sense"):
+                    alerts.append("hedged_basket_candidate")
+                if hedge.get("option_move_major"):
+                    alerts.append("basket_on_"
+                                  f"{hedge.get('hedge_verdict') or 'option_move'}")
+            whip = self.whiplash_latest.get(index) or {}
+            if whip:
+                out.update({
+                    "whiplash_score": whip.get("whiplash_score"),
+                    "whiplash_level": whip.get("whiplash_level"),
+                    "whiplash_factors": ",".join(
+                        whip.get("whiplash_factors") or []),
+                    "whiplash_actions": ",".join(
+                        whip.get("whiplash_actions") or []),
+                    "hedge_tier": whip.get("hedge_tier"),
+                    "insurance_summary": whip.get("insurance_summary"),
+                    "insurance_cost_pct": whip.get("insurance_cost_pct"),
+                    "put_insurance_cost_pct": whip.get(
+                        "put_insurance_cost_pct"),
+                    "call_insurance_cost_pct": whip.get(
+                        "call_insurance_cost_pct"),
+                })
+                if whip.get("whiplash_level") in ("ELEVATED", "HIGH"):
+                    alerts.append(f"whiplash_{whip.get('whiplash_level')}")
             flow = self.flow_snapshot or {}
             if flow:
                 out.update({
@@ -2161,7 +2341,6 @@ class LivePaperTrader:
                 abs_corr = abs(corr.get("corr", 0.0) or 0.0)
                 if abs_corr >= 0.7:
                     alerts.append(f"idx_corr_{corr.get('regime')}:{corr.get('corr'):.2f}")
-            alerts = list(latest.get("alerts") or [])
             if cal.get("is_expiry_day"):
                 alerts.append("expiry_day")
             if cal.get("is_monthly_expiry"):
@@ -2191,6 +2370,9 @@ class LivePaperTrader:
                 row[f"soft_{key}_breadth_gap_pct"] = snap.get("breadth_gap_pct")
                 row[f"soft_{key}_breadth_ex_top5_pct"] = snap.get(
                     "breadth_ex_top5_pct")
+                row[f"soft_{key}_dispersion_pct"] = snap.get("dispersion_pct")
+                row[f"soft_{key}_weight_coverage_pct"] = snap.get(
+                    "weight_coverage")
                 row[f"soft_{key}_top5_impact_pp"] = snap.get("top5_impact_pp")
                 row[f"soft_{key}_rest_impact_pp"] = snap.get("rest_impact_pp")
                 daily = snap.get("daily_regime") or {}
@@ -2204,6 +2386,53 @@ class LivePaperTrader:
                 pos = self.option_positioning.get(index) or {}
                 row[f"soft_{key}_pcr_oi"] = pos.get("pcr_oi")
                 row[f"soft_{key}_gex_proxy_cr"] = pos.get("gex_proxy_cr")
+                row[f"soft_{key}_option_straddle_pct"] = pos.get(
+                    "atm_straddle_pct")
+                row[f"soft_{key}_option_straddle_chg_pct"] = pos.get(
+                    "option_straddle_chg_pct")
+                row[f"soft_{key}_option_oi_chg_pct"] = pos.get(
+                    "option_oi_chg_pct")
+                row[f"soft_{key}_option_spot_chg_pct"] = pos.get(
+                    "option_spot_chg_pct")
+                row[f"soft_{key}_option_move_major"] = pos.get(
+                    "option_move_major")
+                row[f"soft_{key}_option_move_reasons"] = pos.get(
+                    "option_move_reasons")
+                arb = self.arbitrage_latest.get(index) or {}
+                row[f"soft_{key}_basis_pp"] = arb.get("basis_pp")
+                row[f"soft_{key}_basis_direction"] = arb.get("basis_direction")
+                row[f"soft_{key}_basis_alert"] = arb.get("basis_alert")
+                row[f"soft_{key}_arb_opportunity"] = arb.get(
+                    "arb_opportunity")
+                row[f"soft_{key}_option_flow_bias"] = arb.get(
+                    "option_flow_bias")
+                row[f"soft_{key}_option_vs_basket_divergence"] = arb.get(
+                    "option_vs_basket_divergence")
+                row[f"soft_{key}_realized_vs_implied_ratio"] = arb.get(
+                    "realized_vs_implied_ratio")
+                hedge = self.basket_hedge_latest.get(index) or {}
+                row[f"soft_{key}_basket_signal"] = hedge.get("basket_signal")
+                row[f"soft_{key}_hedge_instrument"] = hedge.get(
+                    "hedge_instrument")
+                row[f"soft_{key}_hedge_cost_pct"] = hedge.get("hedge_cost_pct")
+                row[f"soft_{key}_hedge_cost_vs_expected"] = hedge.get(
+                    "hedge_cost_vs_expected")
+                row[f"soft_{key}_hedge_verdict"] = hedge.get("hedge_verdict")
+                row[f"soft_{key}_hedged_basket_makes_sense"] = hedge.get(
+                    "hedged_basket_makes_sense")
+                row[f"soft_{key}_hedge_basis_risk"] = hedge.get("basis_risk")
+                whip = self.whiplash_latest.get(index) or {}
+                row[f"soft_{key}_whiplash_score"] = whip.get(
+                    "whiplash_score")
+                row[f"soft_{key}_whiplash_level"] = whip.get(
+                    "whiplash_level")
+                row[f"soft_{key}_whiplash_factors"] = ",".join(
+                    whip.get("whiplash_factors") or [])
+                row[f"soft_{key}_whiplash_actions"] = ",".join(
+                    whip.get("whiplash_actions") or [])
+                row[f"soft_{key}_hedge_tier"] = whip.get("hedge_tier")
+                row[f"soft_{key}_insurance_cost_pct"] = whip.get(
+                    "insurance_cost_pct")
                 cal = self._calendar_context(index)
                 row[f"soft_{key}_days_to_expiry"] = cal.get("days_to_expiry")
                 row[f"soft_{key}_is_expiry_day"] = cal.get("is_expiry_day")
@@ -5197,6 +5426,9 @@ class LivePaperTrader:
                     i: None for i in self.indices
                 }
                 self.soft_latest = {i: {} for i in self.indices}
+                self.arbitrage_latest = {i: {} for i in self.indices}
+                self.basket_hedge_latest = {i: {} for i in self.indices}
+                self.whiplash_latest = {i: {} for i in self.indices}
                 self._last_option_positioning_fetch = None
                 self._last_flow_attempt_date = None
                 logging.info("[DAY] New session %s | capital Rs.%.2f | daily loss limit Rs.%.2f",
