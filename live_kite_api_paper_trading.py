@@ -103,7 +103,29 @@ import time as time_mod
 import urllib.request
 import uuid
 from shadow_early_exit import ShadowEarlyExitTracker
-from constituent_impact import fetch_constituent_impacts, format_constituent_impact
+from constituent_impact import (fetch_constituent_impacts,
+                                 format_constituent_impact,
+                                 fetch_constituent_breakouts)
+from soft_observability import (close_shadow_hedge,
+                                compute_basis_arbitrage,
+                                compute_gap_from_prev_close,
+                                compute_hedge_overlay_impact,
+                                compute_index_correlation,
+                                compute_option_movement,
+                                compute_option_positioning,
+                                compute_whiplash_risk,
+                                evaluate_basket_hedge,
+                                expiry_calendar,
+                                fetch_fii_dii_flows,
+                                format_basis_arbitrage,
+                                format_basket_hedge,
+                                format_flows,
+                                format_option_positioning,
+                                format_shadow_hedge,
+                                format_whiplash,
+                                mark_shadow_hedge,
+                                open_shadow_hedge,
+                                rebalance_window)
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields as dataclass_fields
@@ -163,6 +185,8 @@ FALLBACK_LOT_SIZES = {"NIFTY": 65, "BANKNIFTY": 30, "SENSEX": 20}
 STRIKE_STEP = 50                    # Nifty strike grid
 BANKNIFTY_STRIKE_STEP = 100         # Bank Nifty strike grid
 SENSEX_STRIKE_STEP = 100            # BSE SENSEX strike grid
+# Soft observability breadcrumb windows (log-only, expE-style).
+SOFT_BREADTH_WINDOWS = (3, 5)
 
 # Indices traded live (one position per index, per statergy.txt).
 # SENSEX is opt-in (StrategyConfig.enable_sensex / --enable-sensex) because it
@@ -204,6 +228,13 @@ CONSTITUENT_IMPACT_LOG_INTERVAL_SECONDS = 300
 # Each whole percent of weighted global move shifts the Nifty probability by
 # this many points (clamped 0..100). Baseline 50% = neutral.
 GLOBAL_INDEX_PROB_SCALE = 5.0
+# Asia-led scheme (Nikkei + Hang Seng): a soft, alternate global read from the
+# weight scheme with the best 2y correlation to Nifty next-day returns.
+# Logged only; never changes the main bias.
+GLOBAL_ASIA_WEIGHTS = {
+    "Nikkei 225": 0.60,
+    "Hang Seng":  0.40,
+}
 
 # ntfy push topic for mobile notifications (default; KITE_NTFY_TOPIC wins).
 # Subscribe on your phone: https://ntfy.sh/MOTHERCANDLE_RAVI
@@ -520,6 +551,11 @@ class StrategyConfig:
     # Experiment 3 (the validated backtest) simply skips signals while ADX > 35.
     # Set False to paper-trade them instead and unlock LIVE after one paper win.
     skip_signals_in_paper: bool = True
+
+    # Soft observability (log-only, never gates entries/exits). expE runs with
+    # this ON; expC/expD can opt in via --soft-observability.
+    soft_observability: bool = False
+    option_positioning_strikes: int = 10
 
     # Handbook rule 9: stay out when India VIX is extremely low.
     # VIX < 10 occurred on 3.6% of sessions in Sep-2024..Mar-2026 and the filter
@@ -1147,11 +1183,49 @@ class LivePaperTrader:
         self.global_index_weighted_pct: Optional[float] = None
         self.global_index_nifty_prob: Optional[float] = None
         self.global_index_bias: str = "NEUTRAL"
+        self.global_index_asia_pct: Optional[float] = None
+        self.global_index_asia_prob: Optional[float] = None
+        self.global_index_asia_bias: str = "NEUTRAL"
         self._last_global_index_fetch: Optional[datetime] = None
         # Constituent breadth / FF-weighted impact snapshots (log-only),
         # keyed by index ("NIFTY"/"BANKNIFTY").
         self.constituent_impact_snapshots: dict[str, dict] = {}
         self._last_constituent_impact_fetch: Optional[datetime] = None
+        # Constituent mother-candle breakout status (log-only, soft),
+        # keyed by index -> {symbol: {body_ratio, mc_breakout, direction, ...}}.
+        self.constituent_breakouts: dict[str, dict[str, dict]] = {}
+        # Soft observability state (log-only): breadth history per candle,
+        # option positioning snapshot, FII/DII flows and calendar context.
+        self.constituent_breadth_history: dict[str, deque] = {
+            i: deque(maxlen=max(SOFT_BREADTH_WINDOWS)) for i in self.indices
+        }
+        self._last_breadth_history_key: dict[str, Optional[datetime]] = {
+            i: None for i in self.indices
+        }
+        self.soft_latest: dict[str, dict] = {i: {} for i in self.indices}
+        self.arbitrage_latest: dict[str, dict] = {i: {} for i in self.indices}
+        self.basket_hedge_latest: dict[str, dict] = {i: {} for i in self.indices}
+        self.whiplash_latest: dict[str, dict] = {i: {} for i in self.indices}
+        # Paper-only shadow hedge accounting (log-only; never touches the
+        # trade ledger or live orders): one candidate hedge per index,
+        # marked with the Black-Scholes VIX/spot proxy.
+        self.shadow_hedge_active: dict[str, Optional[dict]] = {
+            i: None for i in self.indices}
+        self.shadow_hedge_closed_history: list[dict] = []
+        self.shadow_hedge_latest: dict[str, dict] = {
+            i: {} for i in self.indices}
+        self.option_positioning: dict[str, dict] = {}
+        self._last_option_positioning_fetch: Optional[datetime] = None
+        # OI history for build-up type classification (log-only, soft),
+        # keyed by index -> {"call_oi": float, "put_oi": float, "spot": float, "ts": datetime}.
+        self.oi_history: dict[str, dict] = {}
+        # Daily close cache and live gap references for soft gap computation.
+        self._daily_closes_cache: dict[str, Optional[pd.Series]] = {}
+        self._prev_close: dict[str, Optional[float]] = {
+            i: None for i in self.indices}
+        self._today_open: dict[str, Optional[float]] = {
+            i: None for i in self.indices}
+        self.flow_snapshot: dict = {}
         self.day_realized_pnl = 0.0
         self.trading_halted_today = False
         self.halt_reason = ""
@@ -1266,6 +1340,13 @@ class LivePaperTrader:
             self._fetch_global_index_trends()
             # Constituent breadth/impact snapshot (log-only, fail-open).
             self._fetch_constituent_impact()
+            # Daily close cache for soft gap-from-prev-close computation.
+            from soft_observability import load_index_daily_closes
+            for idx in self.indices:
+                try:
+                    self._daily_closes_cache[idx] = load_index_daily_closes(idx)
+                except Exception:
+                    self._daily_closes_cache[idx] = None
 
             # Start the ntfy worker BEFORE the restore: the restore queues
             # alerts (booked / left open), and starting the worker afterwards
@@ -1520,6 +1601,27 @@ class LivePaperTrader:
         else:
             self.global_index_nifty_prob = None
             self.global_index_bias = "NEUTRAL"
+        # Asia-led scheme (Nikkei + Hang Seng): a soft, alternate global read
+        # from the weight scheme with the best 2y correlation to Nifty next-day
+        # returns. Logged only; never changes the main bias.
+        asia_move = 0.0
+        asia_wsum = 0.0
+        for name, weight in GLOBAL_ASIA_WEIGHTS.items():
+            t = trends.get(name)
+            if t is not None:
+                asia_move += weight * t["change_pct"]
+                asia_wsum += abs(weight)
+        if asia_wsum > 0:
+            self.global_index_asia_pct = round(asia_move / asia_wsum, 4)
+            aprob = 50.0 + self.global_index_asia_pct * GLOBAL_INDEX_PROB_SCALE
+            self.global_index_asia_prob = round(max(0.0, min(100.0, aprob)), 1)
+            self.global_index_asia_bias = (
+                "BULLISH" if self.global_index_asia_prob > 55 else
+                "BEARISH" if self.global_index_asia_prob < 45 else "NEUTRAL")
+        else:
+            self.global_index_asia_pct = None
+            self.global_index_asia_prob = None
+            self.global_index_asia_bias = "NEUTRAL"
         self._last_global_index_fetch = now
         self._log_global_index_trends()
 
@@ -1537,9 +1639,17 @@ class LivePaperTrader:
                         if self.global_index_weighted_pct is not None else "n/a")
         prob_txt = (f"{self.global_index_nifty_prob:.1f}%"
                     if self.global_index_nifty_prob is not None else "n/a")
+        asia_txt = (f"{getattr(self, 'global_index_asia_pct', None):+.2f}%"
+                    if getattr(self, 'global_index_asia_pct', None) is not None
+                    else "n/a")
+        asia_prob = (f"{getattr(self, 'global_index_asia_prob', None):.1f}%"
+                     if getattr(self, 'global_index_asia_prob', None) is not None
+                     else "n/a")
         logging.info(
-            "[GLOBAL INDEX] %s | weighted move %s | Nifty up-probability %s (%s)",
-            " | ".join(parts), weighted_txt, prob_txt, self.global_index_bias)
+            "[GLOBAL INDEX] %s | weighted move %s | Nifty up-probability %s (%s) | "
+            "Asia(Nikkei+HSI) %s -> %s (%s)",
+            " | ".join(parts), weighted_txt, prob_txt, self.global_index_bias,
+            asia_txt, asia_prob, getattr(self, 'global_index_asia_bias', 'NEUTRAL'))
 
     def _global_index_daily_row(self) -> dict:
         """Flatten the global-index snapshot into daily.csv column values."""
@@ -1563,6 +1673,9 @@ class LivePaperTrader:
         row["gi_weighted_move_pct"] = self.global_index_weighted_pct
         row["gi_nifty_up_prob_pct"] = self.global_index_nifty_prob
         row["gi_nifty_bias"] = self.global_index_bias
+        row["gi_asia_move_pct"] = getattr(self, "global_index_asia_pct", None)
+        row["gi_asia_up_prob_pct"] = getattr(self, "global_index_asia_prob", None)
+        row["gi_asia_bias"] = getattr(self, "global_index_asia_bias", "NEUTRAL")
         return row
 
     # ----------------------------------------------- constituent impact
@@ -1666,6 +1779,14 @@ class LivePaperTrader:
                 logging.info("Warm-up %s: resumed the in-progress %s bar.",
                              index, last_start.strftime("%H:%M"))
 
+            # Capture the previous session's close for live gap computation.
+            try:
+                prev_close_val = float(df["close"].iloc[-1])
+                self._prev_close[index] = prev_close_val
+                logging.debug("Warm-up %s: prev_close=%.2f from %s",
+                              index, prev_close_val, df.index[-1])
+            except (IndexError, ValueError, TypeError):
+                self._prev_close[index] = None
             # prime() clears the builder (and with it `current`), so the in-progress
             # bar has to be attached AFTER priming.
             count = self.candles[index].prime(df)
@@ -1905,6 +2026,9 @@ class LivePaperTrader:
                         self._day_open_gap[index] = (
                             gap,
                             (gap / prev_close * 100.0) if prev_close else None)
+                        # Capture today's open for live gap computation in
+                        # soft signal fields.
+                        self._today_open[index] = float(curr["open"])
                     except Exception:
                         pass
             if candle_start.time() == dtime(9, 15):
@@ -1932,6 +2056,9 @@ class LivePaperTrader:
 
             if self.cfg.debug_signals:
                 self._log_candle_trace(df, curr, prev, candle_start, close_time, index)
+
+            # Soft, log-only breadth history / divergence update (never gates).
+            self._record_soft_candle(index, curr, prev, df, candle_start)
 
             signal, opt_type = detect_signal(curr, prev)
             if not signal:
@@ -4085,7 +4212,7 @@ class LivePaperTrader:
         if (premium is not None and atr is not None
                 and np.isfinite(float(atr)) and float(atr) > 0):
             premium_atr = float(premium) / float(atr)
-        return {
+        row = {
             "signal_time": signal_time,
             "signal_close": close_dt,
             "signal_id": f"{index}:{close_dt:%Y%m%d:%H%M}",
@@ -4118,6 +4245,11 @@ class LivePaperTrader:
             "event_day": self.cfg.event_day,
             "event_label": self.cfg.event_label,
         }
+        try:
+            row.update(self._soft_signal_fields(index))
+        except Exception as exc:
+            logging.debug("Soft signal fields failed: %s", exc)
+        return row
 
     def _append_signal_row(self, decision: str, skip_reason: str = "",
                            **fields) -> None:
@@ -4201,6 +4333,11 @@ class LivePaperTrader:
                                                if gap[1] is not None else None)
             # Global-index trend snapshot for Nifty movement probability.
             row.update(self._global_index_daily_row())
+            # Soft observability columns for daily.csv.
+            try:
+                row.update(self._soft_daily_row())
+            except Exception as exc:
+                logging.debug("Soft daily row failed: %s", exc)
             with self._csv_lock:
                 path = self._daily_csv_path
                 existing = None
@@ -4231,6 +4368,721 @@ class LivePaperTrader:
                                                encoding="utf-8")
         except Exception as exc:
             logging.error("Could not write daily row for %s: %s", day, exc)
+
+    # -------------------------------------------------- soft observability
+    def _update_hedge_analysis(
+        self,
+        index: str,
+        *,
+        spot: Optional[float] = None,
+        index_day_chg_pct: Optional[float] = None,
+        gap: Optional[dict] = None,
+        log: bool = False,
+    ) -> dict:
+        """Refresh log-only arbitrage / basket-hedge / whiplash analysis.
+
+        Fail-open and observational: updates in-memory snapshots for CSV/log
+        columns and never gates or changes any entry/exit decision.
+        """
+        if not getattr(self.cfg, "soft_observability", False):
+            return {}
+        try:
+            snap = self.constituent_impact_snapshots.get(index)
+            pos = self.option_positioning.get(index)
+            if spot is None:
+                spot = self.last_spot_price.get(index)
+            if gap is None:
+                gap = compute_gap_from_prev_close(
+                    index,
+                    daily=self._daily_closes_cache.get(index),
+                    today_open=self._today_open.get(index),
+                    prev_close=self._prev_close.get(index),
+                )
+            arb = compute_basis_arbitrage(
+                index, snap, pos=pos,
+                index_spot=spot,
+                prev_close=self._prev_close.get(index),
+                index_day_chg_pct=index_day_chg_pct,
+                vix_pct=self.india_vix,
+            )
+            hedge = evaluate_basket_hedge(
+                index, snap, pos=pos, arb=arb,
+                spot=spot, vix_pct=self.india_vix,
+            )
+            corr = None
+            try:
+                other = "BANKNIFTY" if index.upper() == "NIFTY" else "NIFTY"
+                corr = compute_index_correlation(index, other)
+            except Exception:
+                corr = None
+            cal = self._calendar_context(index)
+            whip = compute_whiplash_risk(
+                index, snap=snap, pos=pos, arb=arb, gap=gap,
+                global_bias=self.global_index_bias,
+                vix_pct=self.india_vix, expiry=cal, idx_corr=corr,
+                hedge=hedge,
+            )
+            self.arbitrage_latest[index] = arb or {}
+            self.basket_hedge_latest[index] = hedge or {}
+            self.whiplash_latest[index] = whip or {}
+            if log:
+                if arb:
+                    logging.info(format_basis_arbitrage(index, arb))
+                if hedge:
+                    logging.info(format_basket_hedge(index, hedge))
+                if whip and (whip.get("whiplash_level") != "LOW"
+                             or float(whip.get("whiplash_score") or 0.0) >= 15.0):
+                    logging.info(format_whiplash(index, whip))
+                elif whip:
+                    logging.debug(format_whiplash(index, whip))
+            # Paper-only cost/benefit/P&L tracker for the candidate hedge.
+            try:
+                self._update_shadow_hedge(
+                    index, hedge, spot=spot, vix_pct=self.india_vix,
+                    log=log, now=now_ist())
+            except Exception as exc:
+                logging.debug("Shadow hedge update failed for %s: %s", index, exc)
+            return {
+                "arb": arb, "hedge": hedge, "whiplash": whip,
+                "gap": gap, "corr": corr,
+            }
+        except Exception as exc:
+            logging.debug("Hedge/whiplash analysis failed for %s: %s",
+                          index, exc)
+            return {}
+
+    def _shadow_hedge_notional(self) -> float:
+        """Per-index proxy notional: equal share of day-start capital."""
+        try:
+            cap = float(self.day_start_capital or self.capital or 0.0)
+            n = max(1, len(self.indices))
+            return max(0.0, cap / n)
+        except Exception:
+            return 0.0
+
+    def _shadow_hedge_context(self) -> dict:
+        """Aggregate paper shadow hedge cost/benefit and P&L impact."""
+        try:
+            active_map = getattr(self, "shadow_hedge_active", {}) or {}
+            active = [p for p in active_map.values()
+                      if isinstance(p, dict) and p]
+            closed = getattr(self, "shadow_hedge_closed_history", []) or []
+            return compute_hedge_overlay_impact(
+                active, closed,
+                actual_day_pnl=getattr(self, "day_realized_pnl", 0.0),
+                actual_total_pnl=getattr(self, "realized_pnl", 0.0),
+                day_start_capital=getattr(self, "day_start_capital", None))
+        except Exception as exc:
+            logging.debug("Shadow hedge context failed: %s", exc)
+            return {}
+
+    def _update_shadow_hedge(self, index: str, hedge: Optional[dict], *,
+                             spot: Optional[float],
+                             vix_pct: Optional[float],
+                             log: bool = False,
+                             now: Optional[datetime] = None) -> dict:
+        """Mark/open the paper-only shadow hedge. Never gates or trades."""
+        if not getattr(self.cfg, "soft_observability", False):
+            return {}
+        try:
+            ts = now or now_ist()
+            spot_f = float(spot) if spot is not None else None
+            if spot_f is None or not np.isfinite(spot_f) or spot_f <= 0:
+                return {}
+            vix_f = (float(vix_pct) if vix_pct is not None
+                     and np.isfinite(float(vix_pct)) else None)
+            latest: dict = {}
+            active_map = getattr(self, "shadow_hedge_active", None)
+            if active_map is None:
+                active_map = {i: None for i in self.indices}
+                self.shadow_hedge_active = active_map
+            latest_map = getattr(self, "shadow_hedge_latest", None)
+            if latest_map is None:
+                latest_map = {i: {} for i in self.indices}
+                self.shadow_hedge_latest = latest_map
+            closed_hist = getattr(self, "shadow_hedge_closed_history", None)
+            if closed_hist is None:
+                closed_hist = []
+                self.shadow_hedge_closed_history = closed_hist
+            active = active_map.get(index)
+            if active:
+                marked = mark_shadow_hedge(active, spot=spot_f, vix_pct=vix_f,
+                                           now=ts)
+                if marked is not None:
+                    if marked.get("expired"):
+                        closed = close_shadow_hedge(
+                            active, spot=spot_f, vix_pct=vix_f, now=ts,
+                            reason="expiry")
+                        if closed is not None:
+                            closed_hist.append(closed)
+                            active_map[index] = None
+                            latest = closed
+                            if log:
+                                logging.info(format_shadow_hedge(
+                                    index, closed, self._shadow_hedge_context()))
+                    else:
+                        active_map[index] = marked
+                        latest = marked
+                        if log:
+                            logging.info(format_shadow_hedge(
+                                index, marked, self._shadow_hedge_context()))
+            if active_map.get(index) is None:
+                hedge_d = hedge if isinstance(hedge, dict) else {}
+                if hedge_d.get("hedged_basket_makes_sense"):
+                    opened = open_shadow_hedge(
+                        index, hedge_d, spot=spot_f, vix_pct=vix_f,
+                        notional_rupees=self._shadow_hedge_notional(), now=ts)
+                    if opened is not None:
+                        marked = mark_shadow_hedge(
+                            opened, spot=spot_f, vix_pct=vix_f, now=ts) or opened
+                        active_map[index] = marked
+                        latest = marked
+                        if log:
+                            logging.info(format_shadow_hedge(
+                                index, marked, self._shadow_hedge_context()))
+            if latest:
+                latest_map[index] = latest
+            return latest
+        except Exception as exc:
+            logging.debug("Shadow hedge update failed for %s: %s", index, exc)
+            return {}
+
+    def _close_shadow_hedges(self, reason: str = "session_end",
+                             now: Optional[datetime] = None) -> None:
+        """Liquidate paper shadow hedges at session end/shutdown (fail-open)."""
+        try:
+            ts = now or now_ist()
+            active_map = getattr(self, "shadow_hedge_active", None) or {}
+            spot_map = getattr(self, "last_spot_price", None) or {}
+            for index in list(active_map):
+                active = active_map.get(index)
+                if not active:
+                    continue
+                spot = (spot_map.get(index)
+                        or active.get("mark_spot") or active.get("entry_spot"))
+                closed = close_shadow_hedge(
+                    active, spot=spot,
+                    vix_pct=getattr(self, "india_vix", None)
+                    or active.get("mark_vix")
+                    or active.get("entry_vix"), now=ts, reason=reason)
+                # Clear the active slot BEFORE aggregating/logging so the
+                # closed position is not counted twice (active + closed).
+                self.shadow_hedge_active[index] = None
+                if closed is not None:
+                    self.shadow_hedge_closed_history.append(closed)
+                    self.shadow_hedge_latest[index] = closed
+                    logging.info(format_shadow_hedge(
+                        index, closed, self._shadow_hedge_context()))
+        except Exception as exc:
+            logging.debug("Close shadow hedges failed: %s", exc)
+
+    def _record_soft_candle(self, index: str, curr: pd.Series, prev: pd.Series,
+                            df: pd.DataFrame, candle_start: datetime) -> None:
+        """Update log-only soft breadth history and divergence at candle close."""
+        if not getattr(self.cfg, "soft_observability", False):
+            return
+        try:
+            snap = self.constituent_impact_snapshots.get(index)
+            hist = self.constituent_breadth_history.setdefault(
+                index, deque(maxlen=max(SOFT_BREADTH_WINDOWS)))
+            if self._last_breadth_history_key.get(index) != candle_start:
+                self._last_breadth_history_key[index] = candle_start
+                if snap is not None and snap.get("breadth_pct") is not None:
+                    hist.append(float(snap["breadth_pct"]))
+                else:
+                    hist.append(float("nan"))
+            # Index day change vs the prior session's last close (fallback bar open).
+            prior_close = None
+            try:
+                dates = df.index.date
+                idx = np.where(dates < candle_start.date())[0]
+                if len(idx) > 0:
+                    prior_close = float(df.iloc[int(idx[-1])]["close"])
+            except Exception:
+                prior_close = None
+            ref = prior_close if prior_close else float(curr.get("open", 0.0))
+            index_chg = ((float(curr["close"]) - ref) / ref * 100.0
+                         if ref else 0.0)
+            breadth = (float(snap["breadth_pct"])
+                       if snap is not None and snap.get("breadth_pct") is not None
+                       else None)
+            divergence = ""
+            if breadth is not None:
+                if index_chg > 0 and breadth < 50.0:
+                    divergence = "index_up_breadth_weak"
+                elif index_chg < 0 and breadth > 50.0:
+                    divergence = "index_down_breadth_strong"
+                elif index_chg > 0 and breadth > 50.0:
+                    divergence = "aligned_up"
+                elif index_chg < 0 and breadth < 50.0:
+                    divergence = "aligned_down"
+                else:
+                    divergence = "flat"
+            valid_hist = [v for v in hist if np.isfinite(v)]
+            ma_vals = {}
+            for window in SOFT_BREADTH_WINDOWS:
+                ma_vals[window] = (float(np.mean(valid_hist[-window:]))
+                                   if len(valid_hist) >= min(window, len(hist))
+                                   else None)
+            latest = {
+                "index_day_chg_pct": index_chg,
+                "breadth_divergence": divergence,
+                "breadth_ma3": ma_vals.get(3),
+                "breadth_ma5": ma_vals.get(5),
+                "breadth_history_n": len(valid_hist),
+                "alerts": [],
+            }
+            if divergence in ("index_up_breadth_weak",
+                              "index_down_breadth_strong"):
+                latest["alerts"].append(divergence)
+            if snap is not None and snap.get("breadth_weight_divergence"):
+                latest["alerts"].append("ew_ff_breadth_divergence")
+            self.soft_latest[index] = latest
+            # Log-only relative-value / basket-hedge / whiplash monitor.
+            self._update_hedge_analysis(
+                index, spot=float(curr["close"]),
+                index_day_chg_pct=index_chg, log=True)
+            if latest["alerts"]:
+                logging.info(
+                    "[SOFT] %s %s close %s | breadth %s | EW/FF gap %s | "
+                    "ex-top5 %s | MA3 %s MA5 %s | alerts=%s",
+                    index, candle_start.strftime("%H:%M"),
+                    f"{float(curr['close']):.1f}",
+                    "n/a" if breadth is None else f"{breadth:.1f}%",
+                    ("n/a" if snap is None or snap.get("breadth_gap_pct") is None
+                     else f"{float(snap['breadth_gap_pct']):+.1f}pp"),
+                    ("n/a" if snap is None or snap.get("breadth_ex_top5_pct") is None
+                     else f"{float(snap['breadth_ex_top5_pct']):.1f}%"),
+                    "n/a" if latest["breadth_ma3"] is None
+                    else f"{latest['breadth_ma3']:.1f}%",
+                    "n/a" if latest["breadth_ma5"] is None
+                    else f"{latest['breadth_ma5']:.1f}%",
+                    ",".join(latest["alerts"]))
+        except Exception as exc:
+            logging.debug("Soft candle observability failed for %s: %s", index, exc)
+
+    def _calendar_context(self, index: str) -> dict:
+        """Soft expiry / rebalance calendar context (in-memory, no network)."""
+        today = now_ist().date()
+        out = {
+            "nearest_expiry": "", "days_to_expiry": None,
+            "is_expiry_day": False, "is_monthly_expiry": False,
+            "days_to_monthly_expiry": None,
+        }
+        try:
+            df = self.instruments_nfo
+            if df is not None and not df.empty and index in ("NIFTY", "BANKNIFTY"):
+                chain = df[(df["name"] == index) &
+                           (df["segment"] == "NFO-OPT")]
+                expiries = pd.to_datetime(chain["expiry"], errors="coerce").dropna()
+                out.update(expiry_calendar(expiries.tolist(), today=today))
+        except Exception as exc:
+            logging.debug("Expiry calendar failed for %s: %s", index, exc)
+        try:
+            out.update(rebalance_window(today))
+        except Exception:
+            out.update({"rebalance_window": False, "rebalance_phase": "",
+                        "rebalance_days": None, "rebalance_date": ""})
+        return out
+
+    def _soft_signal_fields(self, index: str) -> dict:
+        """Log-only soft columns attached to every signals.csv row."""
+        out: dict = {}
+        try:
+            snap = self.constituent_impact_snapshots.get(index)
+            latest = self.soft_latest.get(index, {})
+            alerts = list(latest.get("alerts") or [])
+            out.update({
+                "breadth_divergence": latest.get("breadth_divergence") or "",
+                "index_day_chg_pct": latest.get("index_day_chg_pct"),
+                "breadth_ma3": latest.get("breadth_ma3"),
+                "breadth_ma5": latest.get("breadth_ma5"),
+            })
+            if snap is not None:
+                out.update({
+                    "ff_breadth_pct": snap.get("ff_breadth_pct"),
+                    "breadth_gap_pct": snap.get("breadth_gap_pct"),
+                    "breadth_weight_divergence": snap.get(
+                        "breadth_weight_divergence"),
+                    "breadth_ex_top5_pct": snap.get("breadth_ex_top5_pct"),
+                    "ff_move_ex_top5_pct": snap.get("ff_move_ex_top5_pct"),
+                    "constituent_dispersion_pct": snap.get("dispersion_pct"),
+                    "weight_coverage_pct": snap.get("weight_coverage"),
+                    "top5_weight_pct": snap.get("top5_weight_pct"),
+                    "top5_impact_pp": snap.get("top5_impact_pp"),
+                    "rest_impact_pp": snap.get("rest_impact_pp"),
+                })
+                sectors = snap.get("sectors") or []
+                if sectors:
+                    pos = [s for s in sectors if s["impact_pp"] > 0][:2]
+                    neg = [s for s in sectors if s["impact_pp"] < 0]
+                    neg = sorted(neg, key=lambda s: s["impact_pp"])[:2]
+                    out["sector_top_pos"] = ", ".join(
+                        f"{s['sector']} {s['impact_pp']:+.2f}pp" for s in pos)
+                    out["sector_top_neg"] = ", ".join(
+                        f"{s['sector']} {s['impact_pp']:+.2f}pp" for s in neg)
+                breakouts = self.constituent_breakouts.get(index, {}) or {}
+                long_syms = [s for s, d in breakouts.items()
+                             if d.get("direction") == "LONG"]
+                short_syms = [s for s, d in breakouts.items()
+                              if d.get("direction") == "SHORT"]
+                out["const_breakout_long_count"] = len(long_syms)
+                out["const_breakout_short_count"] = len(short_syms)
+                out["const_breakout_symbols"] = ", ".join(
+                    f"{s}:{d.get('direction')}"
+                    for s, d in breakouts.items() if d.get("mc_breakout"))
+                daily = snap.get("daily_regime") or {}
+                if daily:
+                    out.update({
+                        "daily_ad_line": daily.get("ad_line"),
+                        "daily_mcclellan": daily.get("mcclellan_osc"),
+                        "daily_new_highs_52w": daily.get("new_highs_52w"),
+                        "daily_new_lows_52w": daily.get("new_lows_52w"),
+                        "daily_pct_above_200dma": daily.get("pct_above_200dma"),
+                        "daily_regime_asof": daily.get("asof"),
+                    })
+            out.update({
+                "global_asia_move_pct": getattr(self, "global_index_asia_pct", None),
+                "global_asia_prob": getattr(self, "global_index_asia_prob", None),
+                "global_asia_bias": getattr(self, "global_index_asia_bias", "NEUTRAL"),
+            })
+            pos = self.option_positioning.get(index) or {}
+            if pos:
+                out.update({
+                    "pcr_oi": pos.get("pcr_oi"),
+                    "gex_proxy_cr": pos.get("gex_proxy_cr"),
+                    "option_call_oi": pos.get("call_oi"),
+                    "option_put_oi": pos.get("put_oi"),
+                    "option_expiry": pos.get("expiry"),
+                    "oi_buildup": pos.get("oi_buildup"),
+                    "oi_change_pct": pos.get("oi_change_pct"),
+                    "spot_change_pct": pos.get("spot_change_pct"),
+                    "option_straddle_pct": pos.get("atm_straddle_pct"),
+                    "option_straddle_chg_pct": pos.get("option_straddle_chg_pct"),
+                    "option_oi_chg_pct": pos.get("option_oi_chg_pct"),
+                    "option_spot_chg_pct": pos.get("option_spot_chg_pct"),
+                    "option_straddle_direction": pos.get(
+                        "option_straddle_direction"),
+                    "option_move_major": pos.get("option_move_major"),
+                    "option_move_reasons": pos.get("option_move_reasons"),
+                })
+                if pos.get("oi_buildup"):
+                    alerts.append(f"oi_buildup_{pos.get('oi_buildup')}")
+                if pos.get("option_move_major"):
+                    alerts.append("option_move_major")
+            arb = self.arbitrage_latest.get(index) or {}
+            if arb:
+                out.update({
+                    "arb_basis_pp": arb.get("basis_pp"),
+                    "arb_basis_pts": arb.get("basis_pts"),
+                    "arb_basis_direction": arb.get("basis_direction"),
+                    "arb_basis_alert": arb.get("basis_alert"),
+                    "arb_opportunity": arb.get("arb_opportunity"),
+                    "arb_basket_ff_move_pct": arb.get("basket_ff_move_pct"),
+                    "arb_weight_coverage_pct": arb.get("weight_coverage_pct"),
+                    "option_flow_bias": arb.get("option_flow_bias"),
+                    "option_vs_basket_divergence": arb.get(
+                        "option_vs_basket_divergence"),
+                    "option_straddle_pct": arb.get("option_straddle_pct"),
+                    "option_implied_daily_pct": arb.get(
+                        "option_implied_daily_pct"),
+                    "realized_vs_implied_ratio": arb.get(
+                        "realized_vs_implied_ratio"),
+                })
+                if arb.get("basis_alert"):
+                    alerts.append(f"basis_{arb.get('basis_direction')}")
+                div = arb.get("option_vs_basket_divergence")
+                if div in ("option_bullish_basket_weak",
+                           "option_bearish_basket_strong"):
+                    alerts.append(div)
+            hedge = self.basket_hedge_latest.get(index) or {}
+            if hedge:
+                out.update({
+                    "basket_signal": hedge.get("basket_signal"),
+                    "hedge_instrument": hedge.get("hedge_instrument"),
+                    "hedge_ratio_proxy": hedge.get("hedge_ratio_proxy"),
+                    "hedge_cost_pct": hedge.get("hedge_cost_pct"),
+                    "hedge_cost_vs_expected": hedge.get(
+                        "hedge_cost_vs_expected"),
+                    "put_hedge_cost_pct": hedge.get("put_hedge_cost_pct"),
+                    "call_hedge_cost_pct": hedge.get("call_hedge_cost_pct"),
+                    "hedge_verdict": hedge.get("hedge_verdict"),
+                    "hedged_basket_makes_sense": hedge.get(
+                        "hedged_basket_makes_sense"),
+                    "hedge_basis_risk": hedge.get("basis_risk"),
+                    "hedge_basis_risk_dispersion_pct": hedge.get(
+                        "basis_risk_dispersion_pct"),
+                    "hedge_plan": hedge.get("hedge_plan"),
+                    "hedge_option_move_major": hedge.get("option_move_major"),
+                    "hedge_option_move_reasons": hedge.get(
+                        "option_move_reasons"),
+                })
+                if hedge.get("hedged_basket_makes_sense"):
+                    alerts.append("hedged_basket_candidate")
+                if hedge.get("option_move_major"):
+                    alerts.append("basket_on_"
+                                  f"{hedge.get('hedge_verdict') or 'option_move'}")
+            shadow = (getattr(self, "shadow_hedge_latest", {}) or {}).get(index) or {}
+            if shadow:
+                shadow_closed = str(shadow.get("status", "")).upper() == "CLOSED"
+                shadow_pnl = (shadow.get("realized_pnl_rupees") if shadow_closed
+                              else shadow.get("hedge_pnl_rupees"))
+                out.update({
+                    "shadow_hedge_status": shadow.get("status"),
+                    "shadow_hedge_instrument": shadow.get("hedge_instrument"),
+                    "shadow_hedge_option_type": shadow.get("option_type"),
+                    "shadow_hedge_side": shadow.get("side"),
+                    "shadow_hedge_strike": shadow.get("strike"),
+                    "shadow_hedge_notional_rupees": shadow.get(
+                        "notional_rupees"),
+                    "shadow_hedge_cost_rupees": shadow.get(
+                        "entry_premium_rupees"),
+                    "shadow_hedge_cost_pct": shadow.get("entry_cost_pct"),
+                    "shadow_hedge_value_rupees": (
+                        shadow.get("exit_value_rupees") if shadow_closed
+                        else shadow.get("market_value_rupees")),
+                    "shadow_hedge_benefit_rupees": (
+                        shadow.get("realized_benefit_rupees") if shadow_closed
+                        else shadow.get("hedge_benefit_rupees")),
+                    "shadow_hedge_position_pnl_rupees": shadow_pnl,
+                    "shadow_hedge_position_pnl_pct_notional": (
+                        shadow.get("realized_pnl_pct_notional") if shadow_closed
+                        else shadow.get("hedge_pnl_pct_notional")),
+                    "shadow_hedge_underlying_move_pct": shadow.get(
+                        "underlying_move_pct"),
+                    "shadow_hedge_entry_verdict": shadow.get("entry_verdict"),
+                    "shadow_hedge_close_reason": shadow.get("close_reason"),
+                })
+                if not shadow_closed:
+                    alerts.append("shadow_hedge_active")
+                if shadow_pnl is not None and float(shadow_pnl) > 0:
+                    alerts.append("shadow_hedge_profitable")
+            impact = self._shadow_hedge_context()
+            if impact:
+                out.update({
+                    "shadow_hedge_cost_total_rupees": impact.get(
+                        "shadow_hedge_cost_rupees"),
+                    "shadow_hedge_cost_total_pct_capital": impact.get(
+                        "shadow_hedge_cost_pct_capital"),
+                    "shadow_hedge_benefit_total_rupees": impact.get(
+                        "shadow_hedge_benefit_rupees"),
+                    "shadow_hedge_benefit_total_pct_capital": impact.get(
+                        "shadow_hedge_benefit_pct_capital"),
+                    "shadow_hedge_net_benefit_rupees": impact.get(
+                        "shadow_hedge_net_benefit_rupees"),
+                    "shadow_hedge_benefit_cost_ratio": impact.get(
+                        "shadow_hedge_benefit_cost_ratio"),
+                    "shadow_hedge_net_pnl_rupees": impact.get(
+                        "shadow_hedge_net_pnl_rupees"),
+                    "shadow_hedge_net_pnl_pct_capital": impact.get(
+                        "shadow_hedge_net_pnl_pct_capital"),
+                    "shadow_hedge_day_pnl_unhedged_rupees": impact.get(
+                        "shadow_hedge_day_pnl_unhedged_rupees"),
+                    "shadow_hedge_day_pnl_with_hedge_rupees": impact.get(
+                        "shadow_hedge_day_pnl_with_hedge_rupees"),
+                    "shadow_hedge_total_pnl_unhedged_rupees": impact.get(
+                        "shadow_hedge_total_pnl_unhedged_rupees"),
+                    "shadow_hedge_total_pnl_with_hedge_rupees": impact.get(
+                        "shadow_hedge_total_pnl_with_hedge_rupees"),
+                })
+            whip = self.whiplash_latest.get(index) or {}
+            if whip:
+                out.update({
+                    "whiplash_score": whip.get("whiplash_score"),
+                    "whiplash_level": whip.get("whiplash_level"),
+                    "whiplash_factors": ",".join(
+                        whip.get("whiplash_factors") or []),
+                    "whiplash_actions": ",".join(
+                        whip.get("whiplash_actions") or []),
+                    "hedge_tier": whip.get("hedge_tier"),
+                    "insurance_summary": whip.get("insurance_summary"),
+                    "insurance_cost_pct": whip.get("insurance_cost_pct"),
+                    "put_insurance_cost_pct": whip.get(
+                        "put_insurance_cost_pct"),
+                    "call_insurance_cost_pct": whip.get(
+                        "call_insurance_cost_pct"),
+                })
+                if whip.get("whiplash_level") in ("ELEVATED", "HIGH"):
+                    alerts.append(f"whiplash_{whip.get('whiplash_level')}")
+            flow = self.flow_snapshot or {}
+            if flow:
+                out.update({
+                    "fii_net_cr": flow.get("fii_net_cr"),
+                    "dii_net_cr": flow.get("dii_net_cr"),
+                    "fii_dii_net_cr": flow.get("fii_dii_net_cr"),
+                    "flows_date": flow.get("date"),
+                })
+            cal = self._calendar_context(index)
+            out.update(cal)
+            # Gap from previous close (log-only, soft).
+            gap = compute_gap_from_prev_close(
+                index,
+                daily=self._daily_closes_cache.get(index),
+                today_open=self._today_open.get(index),
+                prev_close=self._prev_close.get(index),
+            )
+            if gap:
+                out["gap_pct"] = gap.get("gap_pct")
+                out["gap_pts"] = gap.get("gap_pts")
+                out["gap_dir"] = gap.get("gap_dir")
+                abs_gap = abs(gap.get("gap_pct", 0.0) or 0.0)
+                if abs_gap >= 1.0:
+                    alerts.append(f"gap_{gap.get('gap_dir')}:{abs(gap.get('gap_pct', 0.0)):.1f}pct")
+            # Index correlation (log-only, soft).
+            other = "BANKNIFTY" if index.upper() == "NIFTY" else "NIFTY"
+            corr = compute_index_correlation(index, other)
+            if corr:
+                out["idx_corr"] = corr.get("corr")
+                out["idx_corr_regime"] = corr.get("regime")
+                abs_corr = abs(corr.get("corr", 0.0) or 0.0)
+                if abs_corr >= 0.7:
+                    alerts.append(f"idx_corr_{corr.get('regime')}:{corr.get('corr'):.2f}")
+            if cal.get("is_expiry_day"):
+                alerts.append("expiry_day")
+            if cal.get("is_monthly_expiry"):
+                alerts.append("monthly_expiry")
+            if cal.get("rebalance_window"):
+                alerts.append(f"rebalance_{cal.get('rebalance_phase', 'window')}")
+            breakouts = self.constituent_breakouts.get(index, {}) or {}
+            for s, d in breakouts.items():
+                if d.get("mc_breakout"):
+                    alerts.append(f"const_breakout_{d.get('direction')}:{s}")
+            out["soft_alerts"] = ",".join(dict.fromkeys(alerts))
+        except Exception as exc:
+            logging.debug("Soft signal fields failed for %s: %s", index, exc)
+        return out
+
+    def _soft_daily_row(self) -> dict:
+        """Soft observability summary columns for daily.csv."""
+        row: dict = {}
+        try:
+            for index, snap in self.constituent_impact_snapshots.items():
+                key = index.lower()
+                if snap is None:
+                    continue
+                row[f"soft_{key}_breadth_pct"] = snap.get("breadth_pct")
+                row[f"soft_{key}_ff_move_pct"] = snap.get("ff_move_pct")
+                row[f"soft_{key}_ff_breadth_pct"] = snap.get("ff_breadth_pct")
+                row[f"soft_{key}_breadth_gap_pct"] = snap.get("breadth_gap_pct")
+                row[f"soft_{key}_breadth_ex_top5_pct"] = snap.get(
+                    "breadth_ex_top5_pct")
+                row[f"soft_{key}_dispersion_pct"] = snap.get("dispersion_pct")
+                row[f"soft_{key}_weight_coverage_pct"] = snap.get(
+                    "weight_coverage")
+                row[f"soft_{key}_top5_impact_pp"] = snap.get("top5_impact_pp")
+                row[f"soft_{key}_rest_impact_pp"] = snap.get("rest_impact_pp")
+                daily = snap.get("daily_regime") or {}
+                if daily:
+                    row[f"soft_{key}_ad_line"] = daily.get("ad_line")
+                    row[f"soft_{key}_mcclellan"] = daily.get("mcclellan_osc")
+                    row[f"soft_{key}_new_highs_52w"] = daily.get("new_highs_52w")
+                    row[f"soft_{key}_new_lows_52w"] = daily.get("new_lows_52w")
+                    row[f"soft_{key}_pct_above_200dma"] = daily.get(
+                        "pct_above_200dma")
+                pos = self.option_positioning.get(index) or {}
+                row[f"soft_{key}_pcr_oi"] = pos.get("pcr_oi")
+                row[f"soft_{key}_gex_proxy_cr"] = pos.get("gex_proxy_cr")
+                row[f"soft_{key}_option_straddle_pct"] = pos.get(
+                    "atm_straddle_pct")
+                row[f"soft_{key}_option_straddle_chg_pct"] = pos.get(
+                    "option_straddle_chg_pct")
+                row[f"soft_{key}_option_oi_chg_pct"] = pos.get(
+                    "option_oi_chg_pct")
+                row[f"soft_{key}_option_spot_chg_pct"] = pos.get(
+                    "option_spot_chg_pct")
+                row[f"soft_{key}_option_move_major"] = pos.get(
+                    "option_move_major")
+                row[f"soft_{key}_option_move_reasons"] = pos.get(
+                    "option_move_reasons")
+                arb = self.arbitrage_latest.get(index) or {}
+                row[f"soft_{key}_basis_pp"] = arb.get("basis_pp")
+                row[f"soft_{key}_basis_direction"] = arb.get("basis_direction")
+                row[f"soft_{key}_basis_alert"] = arb.get("basis_alert")
+                row[f"soft_{key}_arb_opportunity"] = arb.get(
+                    "arb_opportunity")
+                row[f"soft_{key}_option_flow_bias"] = arb.get(
+                    "option_flow_bias")
+                row[f"soft_{key}_option_vs_basket_divergence"] = arb.get(
+                    "option_vs_basket_divergence")
+                row[f"soft_{key}_realized_vs_implied_ratio"] = arb.get(
+                    "realized_vs_implied_ratio")
+                hedge = self.basket_hedge_latest.get(index) or {}
+                row[f"soft_{key}_basket_signal"] = hedge.get("basket_signal")
+                row[f"soft_{key}_hedge_instrument"] = hedge.get(
+                    "hedge_instrument")
+                row[f"soft_{key}_hedge_cost_pct"] = hedge.get("hedge_cost_pct")
+                row[f"soft_{key}_hedge_cost_vs_expected"] = hedge.get(
+                    "hedge_cost_vs_expected")
+                row[f"soft_{key}_hedge_verdict"] = hedge.get("hedge_verdict")
+                row[f"soft_{key}_hedged_basket_makes_sense"] = hedge.get(
+                    "hedged_basket_makes_sense")
+                row[f"soft_{key}_hedge_basis_risk"] = hedge.get("basis_risk")
+                shadow = (getattr(self, "shadow_hedge_latest", {}) or {}).get(index) or {}
+                shadow_closed = str(shadow.get("status", "")).upper() == "CLOSED"
+                row[f"soft_{key}_shadow_hedge_status"] = (
+                    shadow.get("status") or "NONE")
+                row[f"soft_{key}_shadow_hedge_instrument"] = shadow.get(
+                    "hedge_instrument")
+                row[f"soft_{key}_shadow_hedge_option_type"] = shadow.get(
+                    "option_type")
+                row[f"soft_{key}_shadow_hedge_strike"] = shadow.get("strike")
+                row[f"soft_{key}_shadow_hedge_notional_rupees"] = shadow.get(
+                    "notional_rupees")
+                row[f"soft_{key}_shadow_hedge_cost_rupees"] = shadow.get(
+                    "entry_premium_rupees")
+                row[f"soft_{key}_shadow_hedge_cost_pct"] = shadow.get(
+                    "entry_cost_pct")
+                row[f"soft_{key}_shadow_hedge_value_rupees"] = (
+                    shadow.get("exit_value_rupees") if shadow_closed
+                    else shadow.get("market_value_rupees"))
+                row[f"soft_{key}_shadow_hedge_benefit_rupees"] = (
+                    shadow.get("realized_benefit_rupees") if shadow_closed
+                    else shadow.get("hedge_benefit_rupees"))
+                row[f"soft_{key}_shadow_hedge_pnl_rupees"] = (
+                    shadow.get("realized_pnl_rupees") if shadow_closed
+                    else shadow.get("hedge_pnl_rupees"))
+                row[f"soft_{key}_shadow_hedge_pnl_pct_notional"] = (
+                    shadow.get("realized_pnl_pct_notional") if shadow_closed
+                    else shadow.get("hedge_pnl_pct_notional"))
+                row[f"soft_{key}_shadow_hedge_underlying_move_pct"] = (
+                    shadow.get("underlying_move_pct"))
+                row[f"soft_{key}_shadow_hedge_entry_verdict"] = shadow.get(
+                    "entry_verdict")
+                row[f"soft_{key}_shadow_hedge_close_reason"] = shadow.get(
+                    "close_reason")
+                whip = self.whiplash_latest.get(index) or {}
+                row[f"soft_{key}_whiplash_score"] = whip.get(
+                    "whiplash_score")
+                row[f"soft_{key}_whiplash_level"] = whip.get(
+                    "whiplash_level")
+                row[f"soft_{key}_whiplash_factors"] = ",".join(
+                    whip.get("whiplash_factors") or [])
+                row[f"soft_{key}_whiplash_actions"] = ",".join(
+                    whip.get("whiplash_actions") or [])
+                row[f"soft_{key}_hedge_tier"] = whip.get("hedge_tier")
+                row[f"soft_{key}_insurance_cost_pct"] = whip.get(
+                    "insurance_cost_pct")
+                cal = self._calendar_context(index)
+                row[f"soft_{key}_days_to_expiry"] = cal.get("days_to_expiry")
+                row[f"soft_{key}_is_expiry_day"] = cal.get("is_expiry_day")
+                row[f"soft_{key}_is_monthly_expiry"] = cal.get(
+                    "is_monthly_expiry")
+            impact = self._shadow_hedge_context()
+            if impact:
+                for imp_key, imp_val in impact.items():
+                    row[f"soft_{imp_key}"] = imp_val
+            flow = self.flow_snapshot or {}
+            row["soft_fii_net_cr"] = flow.get("fii_net_cr")
+            row["soft_dii_net_cr"] = flow.get("dii_net_cr")
+            row["soft_fii_dii_net_cr"] = flow.get("fii_dii_net_cr")
+            row["soft_flows_date"] = flow.get("date")
+            cal0 = self._calendar_context("NIFTY")
+            row["soft_rebalance_window"] = cal0.get("rebalance_window")
+            row["soft_rebalance_phase"] = cal0.get("rebalance_phase")
+            row["soft_rebalance_date"] = cal0.get("rebalance_date")
+        except Exception as exc:
+            logging.debug("Soft daily row failed: %s", exc)
+        return row
 
     # -------------------------------------------------------------- notify
     def _notify(self, msg: str) -> None:
@@ -4384,6 +5236,11 @@ class LivePaperTrader:
                     f"Day P&L Rs.{day_pnl:,.0f} | Balance Rs.{self.capital:,.0f}"
                 )
                 # Session summary for the CLOSING day, before the counters reset.
+                # Close paper shadow hedges at day roll (log-only, never touches ledger).
+                try:
+                    self._close_shadow_hedges("day_roll", now_ist())
+                except Exception:
+                    logging.debug("Day-roll shadow hedge close failed.")
                 self._day_session_end = now_ist()
                 self._write_daily_row(self.current_day)
                 self.current_day = today
@@ -4846,6 +5703,11 @@ class LivePaperTrader:
             else:
                 logging.info("[EOD] Session end %s reached; exiting cleanly.",
                              self.cfg.session_end.strftime('%H:%M'))
+            # Close paper shadow hedges at session end (log-only, never touches ledger).
+            try:
+                self._close_shadow_hedges("session_end", now_ist())
+            except Exception:
+                logging.debug("Session-end shadow hedge close failed.")
             self._day_session_end = now_ist()
             self._write_daily_row(self.current_day)
             self.running = False
@@ -5015,6 +5877,11 @@ class LivePaperTrader:
             self._square_off("shutdown")
         except Exception:
             logging.exception("Square-off during shutdown failed.")
+        # Close paper shadow hedges at shutdown (log-only, never touches ledger).
+        try:
+            self._close_shadow_hedges("shutdown", now_ist())
+        except Exception:
+            logging.debug("Shutdown shadow hedge close failed.")
         self._day_session_end = now_ist()
         self._write_daily_row(self.current_day)
         try:
@@ -5493,6 +6360,11 @@ def main() -> int:
                         help="log NIFTY 50/BANKNIFTY constituent breadth and "
                              "top free-float-weighted impact contributors "
                              "(log-only, fail-open; default: KITE_CONSTITUENT_IMPACT)")
+    parser.add_argument("--soft-observability", action="store_true",
+                        help="enable log-only soft observability: arbitrage/basis, "
+                             "basket+hedge, whiplash/insurance monitors plus paper "
+                             "shadow hedge cost/benefit/P&L tracking "
+                             "(log-only, fail-open; default: KITE_SOFT_OBSERVABILITY)")
     parser.add_argument("--max-daily-loss-pct", type=float, default=None,
                         help="rule 1: stop new entries after this %% of day-start capital "
                              "is lost (default: KITE_DAILY_LOSS_PCT or 3.5)")
@@ -5663,6 +6535,8 @@ def main() -> int:
     constituent_impact_interval = _env_int(
         "KITE_CONSTITUENT_IMPACT_INTERVAL",
         CONSTITUENT_IMPACT_LOG_INTERVAL_SECONDS)
+    soft_observability = bool(args.soft_observability
+                              or _env_flag("KITE_SOFT_OBSERVABILITY"))
     daily_pct = (args.max_daily_loss_pct if args.max_daily_loss_pct is not None
                  else _env_float("KITE_DAILY_LOSS_PCT", 3.5))
     trail_giveback = (args.trail_giveback if args.trail_giveback is not None
@@ -5843,6 +6717,7 @@ def main() -> int:
                          global_index_log_interval_seconds=global_index_interval,
                          constituent_impact=constituent_impact,
                          constituent_impact_interval_seconds=constituent_impact_interval,
+                         soft_observability=soft_observability,
                          daily_loss_limit=not args.no_daily_loss_limit,
                          max_daily_loss_pct=daily_pct / 100.0,
                          flatten_on_halt=flatten_on_halt,
