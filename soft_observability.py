@@ -1374,3 +1374,311 @@ def format_whiplash(index: str, whip: Optional[dict]) -> str:
         f"{whip.get('whiplash_level', 'LOW')} | factors={factors} | "
         f"actions={actions}{cost_txt}"
     )
+
+
+# --------------------------------------------------------------------------
+# Paper-only shadow hedge accounting for the soft monitor
+# --------------------------------------------------------------------------
+SHADOW_HEDGE_DEFAULT_NOTIONAL_PCT = 100.0
+SHADOW_HEDGE_MIN_OPEN_MINUTES = 15.0
+
+
+def _parse_shadow_ts(value) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None)
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value)).replace(tzinfo=None)
+    except Exception:
+        return None
+
+
+def open_shadow_hedge(
+    index: str,
+    hedge: Optional[dict],
+    *,
+    spot: Optional[float],
+    vix_pct: Optional[float],
+    notional_rupees: float,
+    now: Optional[datetime] = None,
+    horizon_days: float = HEDGE_HORIZON_DAYS,
+    otm_pct: float = HEDGE_OTM_PCT,
+) -> Optional[dict]:
+    """Open a paper-only shadow hedge for a candidate basket hedge.
+
+    The soft monitor does not send orders and does not touch the expE ledger.
+    This records what the protective index option would have cost and lets
+    the monitor mark it to market so cost, benefit and hypothetical total
+    P&L impact can be logged. Fail-open: returns None when not actionable or
+    when a usable cost proxy is unavailable.
+    """
+    try:
+        if not isinstance(hedge, dict) or not hedge:
+            return None
+        if not hedge.get("hedged_basket_makes_sense"):
+            return None
+        instrument = hedge.get("hedge_instrument")
+        if instrument not in ("index_put", "index_call"):
+            return None
+        spot_f = _finite_float(spot)
+        vix_f = _finite_float(vix_pct)
+        notional_f = _finite_float(notional_rupees)
+        if (spot_f is None or spot_f <= 0 or vix_f is None or vix_f <= 0
+                or notional_f is None or notional_f <= 0):
+            return None
+        side = "long" if instrument == "index_put" else "short"
+        cost = estimate_hedge_cost(
+            index, spot_f, vix_f, side=side, otm_pct=otm_pct,
+            horizon_days=horizon_days)
+        premium = _finite_float(cost.get("hedge_premium_proxy"))
+        strike = _finite_float(cost.get("hedge_strike"))
+        cost_pct = _finite_float(cost.get("hedge_cost_pct"))
+        if premium is None or strike is None or cost_pct is None:
+            return None
+        ts = now or now_ist()
+        expiry_ts = ts + timedelta(days=max(float(horizon_days), 1.0 / 24.0))
+        units = notional_f / spot_f
+        is_call = instrument == "index_call"
+        return {
+            "index": index.upper(),
+            "status": "ACTIVE",
+            "option_type": "CE" if is_call else "PE",
+            "side": "long_call" if is_call else "long_put",
+            "hedge_instrument": instrument,
+            "basket_signal": hedge.get("basket_signal"),
+            "entry_verdict": hedge.get("hedge_verdict"),
+            "entry_basis_risk": hedge.get("basis_risk"),
+            "entry_option_move_major": bool(hedge.get("option_move_major")),
+            "entry_time": ts.isoformat(sep=" "),
+            "entry_epoch": ts.timestamp(),
+            "expiry_time": expiry_ts.isoformat(sep=" "),
+            "entry_spot": round(spot_f, 2),
+            "entry_vix": round(vix_f, 2),
+            "strike": round(strike, 2),
+            "otm_pct": round(float(otm_pct), 2),
+            "horizon_days": round(float(horizon_days), 2),
+            "notional_rupees": round(notional_f, 2),
+            "units": round(units, 6),
+            "entry_premium_pts": round(premium, 4),
+            "entry_premium_rupees": round(units * premium, 2),
+            "entry_cost_pct": round(cost_pct, 4),
+            "entry_cost_vs_expected": cost.get("hedge_cost_vs_expected"),
+            "breakeven_adverse_move_pct": round(premium / spot_f * 100.0, 4),
+        }
+    except Exception:
+        return None
+
+
+def mark_shadow_hedge(
+    position: Optional[dict],
+    *,
+    spot: Optional[float],
+    vix_pct: Optional[float] = None,
+    now: Optional[datetime] = None,
+) -> Optional[dict]:
+    """Mark a paper shadow hedge to market (Black-Scholes VIX/spot proxy)."""
+    try:
+        if not isinstance(position, dict) or not position:
+            return None
+        spot_f = _finite_float(spot)
+        if spot_f is None or spot_f <= 0:
+            return None
+        ts = now or now_ist()
+        expiry = _parse_shadow_ts(position.get("expiry_time"))
+        if expiry is None:
+            return None
+        remaining_days = max(0.0, (expiry - ts).total_seconds() / 86400.0)
+        vix_f = _finite_float(vix_pct)
+        if vix_f is None or vix_f <= 0:
+            vix_f = _finite_float(position.get("entry_vix")) or 15.0
+        sigma = max(0.05, min(1.5, vix_f / 100.0))
+        strike = _finite_float(position.get("strike"))
+        units = _finite_float(position.get("units"))
+        cost_rupees = _finite_float(position.get("entry_premium_rupees"))
+        notional = _finite_float(position.get("notional_rupees"))
+        entry_spot = _finite_float(position.get("entry_spot"))
+        if (strike is None or units is None or cost_rupees is None
+                or notional is None or notional <= 0 or entry_spot is None
+                or entry_spot <= 0):
+            return None
+        is_call = str(position.get("option_type") or "PE").upper() == "CE"
+        t_years = remaining_days / 365.0
+        current_premium = bs_price(spot_f, strike, t_years, sigma,
+                                   is_call=is_call)
+        if current_premium is None:
+            return None
+        intrinsic = max(0.0, spot_f - strike) if is_call else max(0.0, strike - spot_f)
+        market_value = units * current_premium
+        intrinsic_value = units * intrinsic
+        pnl = market_value - cost_rupees
+        move_pct = (spot_f - entry_spot) / entry_spot * 100.0
+        adverse_pct = move_pct if is_call else -move_pct
+        out = dict(position)
+        out.update({
+            "status": "ACTIVE",
+            "mark_time": ts.isoformat(sep=" "),
+            "mark_epoch": ts.timestamp(),
+            "mark_spot": round(spot_f, 2),
+            "mark_vix": round(vix_f, 2),
+            "remaining_days": round(remaining_days, 3),
+            "current_premium_pts": round(current_premium, 4),
+            "intrinsic_pts": round(intrinsic, 4),
+            "market_value_rupees": round(market_value, 2),
+            "hedge_cost_rupees": round(cost_rupees, 2),
+            "hedge_benefit_rupees": round(intrinsic_value, 2),
+            "hedge_net_pnl_rupees": round(pnl, 2),
+            "hedge_pnl_rupees": round(pnl, 2),
+            "hedge_pnl_pct_notional": round(pnl / notional * 100.0, 4),
+            "hedge_net_benefit_rupees": round(intrinsic_value - cost_rupees, 2),
+            "underlying_move_pct": round(move_pct, 3),
+            "adverse_move_pct": round(adverse_pct, 3),
+            "expired": bool(remaining_days <= 0.0),
+        })
+        return out
+    except Exception:
+        return None
+
+
+def close_shadow_hedge(
+    position: Optional[dict],
+    *,
+    spot: Optional[float],
+    vix_pct: Optional[float] = None,
+    now: Optional[datetime] = None,
+    reason: str = "close",
+) -> Optional[dict]:
+    """Close a paper shadow hedge and freeze its cost/benefit P&L."""
+    try:
+        marked = mark_shadow_hedge(position, spot=spot, vix_pct=vix_pct, now=now)
+        if marked is None:
+            return None
+        ts = now or now_ist()
+        out = dict(marked)
+        out.update({
+            "status": "CLOSED",
+            "close_time": ts.isoformat(sep=" "),
+            "close_reason": reason,
+            "close_spot": marked.get("mark_spot"),
+            "close_vix": marked.get("mark_vix"),
+            "exit_premium_pts": marked.get("current_premium_pts"),
+            "exit_value_rupees": marked.get("market_value_rupees"),
+            "realized_pnl_rupees": marked.get("hedge_pnl_rupees"),
+            "realized_pnl_pct_notional": marked.get("hedge_pnl_pct_notional"),
+            "realized_benefit_rupees": marked.get("hedge_benefit_rupees"),
+            "realized_net_benefit_rupees": marked.get(
+                "hedge_net_benefit_rupees"),
+            "hedge_pnl_rupees": marked.get("hedge_pnl_rupees"),
+        })
+        return out
+    except Exception:
+        return None
+
+
+def compute_hedge_overlay_impact(
+    active_positions: Optional[Iterable[dict]] = None,
+    closed_today: Optional[Iterable[dict]] = None,
+    *,
+    actual_day_pnl: float = 0.0,
+    actual_total_pnl: float = 0.0,
+    day_start_capital: Optional[float] = None,
+) -> dict:
+    """Aggregate paper shadow hedge cost, benefit and P&L impact.
+
+    The result is a counterfactual overlay: expE's actual ledger is never
+    changed. 'Benefit' is the gross intrinsic protection value currently
+    available (or realized at close); net P&L subtracts the premium cost.
+    """
+    try:
+        actives = [p for p in (active_positions or []) if isinstance(p, dict)]
+        closed = [p for p in (closed_today or []) if isinstance(p, dict)]
+        cost = 0.0
+        benefit = 0.0
+        net_pnl = 0.0
+        for p in actives:
+            if str(p.get("status", "ACTIVE")).upper() != "ACTIVE":
+                continue
+            cost += _finite_float(p.get("entry_premium_rupees")) or 0.0
+            benefit += _finite_float(p.get("hedge_benefit_rupees")) or 0.0
+            net_pnl += _finite_float(p.get("hedge_pnl_rupees")) or 0.0
+        for p in closed:
+            cost += _finite_float(p.get("entry_premium_rupees")) or 0.0
+            benefit += (_finite_float(p.get("realized_benefit_rupees"))
+                        or _finite_float(p.get("hedge_benefit_rupees"))
+                        or 0.0)
+            realized = _finite_float(p.get("realized_pnl_rupees"))
+            if realized is None:
+                realized = _finite_float(p.get("hedge_pnl_rupees")) or 0.0
+            net_pnl += realized
+        cap = _finite_float(day_start_capital) or 0.0
+        day_pnl = _finite_float(actual_day_pnl) or 0.0
+        total_pnl = _finite_float(actual_total_pnl) or 0.0
+        impact_pct = (net_pnl / cap * 100.0) if cap > 0 else None
+        cost_pct_cap = (cost / cap * 100.0) if cap > 0 else None
+        benefit_pct_cap = (benefit / cap * 100.0) if cap > 0 else None
+        benefit_cost_ratio = (benefit / cost) if cost > 0 else None
+        return {
+            "shadow_hedge_active_count": len(actives),
+            "shadow_hedge_closed_count": len(closed),
+            "shadow_hedge_cost_rupees": round(cost, 2),
+            "shadow_hedge_cost_pct_capital": (round(cost_pct_cap, 4)
+                                              if cost_pct_cap is not None
+                                              else None),
+            "shadow_hedge_benefit_rupees": round(benefit, 2),
+            "shadow_hedge_benefit_pct_capital": (round(benefit_pct_cap, 4)
+                                                 if benefit_pct_cap is not None
+                                                 else None),
+            "shadow_hedge_net_benefit_rupees": round(benefit - cost, 2),
+            "shadow_hedge_benefit_cost_ratio": (round(benefit_cost_ratio, 4)
+                                                if benefit_cost_ratio is not None
+                                                else None),
+            "shadow_hedge_net_pnl_rupees": round(net_pnl, 2),
+            "shadow_hedge_net_pnl_pct_capital": (round(impact_pct, 4)
+                                                 if impact_pct is not None
+                                                 else None),
+            "shadow_hedge_day_pnl_unhedged_rupees": round(day_pnl, 2),
+            "shadow_hedge_day_pnl_with_hedge_rupees": round(day_pnl + net_pnl, 2),
+            "shadow_hedge_total_pnl_unhedged_rupees": round(total_pnl, 2),
+            "shadow_hedge_total_pnl_with_hedge_rupees": round(total_pnl + net_pnl, 2),
+            "shadow_hedge_total_pnl_impact_rupees": round(net_pnl, 2),
+        }
+    except Exception:
+        return {}
+
+
+def format_shadow_hedge(index: str, shadow: Optional[dict],
+                        impact: Optional[dict] = None) -> str:
+    """Human-readable paper shadow hedge cost/benefit/P&L line."""
+    if not isinstance(shadow, dict) or not shadow:
+        return f"[HEDGE-PNL] {index} shadow hedge unavailable"
+    status = str(shadow.get("status", "ACTIVE")).upper()
+    pnl = (shadow.get("realized_pnl_rupees") if status == "CLOSED"
+           else shadow.get("hedge_pnl_rupees"))
+    value = (shadow.get("exit_value_rupees") if status == "CLOSED"
+             else shadow.get("market_value_rupees"))
+    benefit = (shadow.get("realized_benefit_rupees") if status == "CLOSED"
+               else shadow.get("hedge_benefit_rupees"))
+    text = (
+        f"[HEDGE-PNL] {index} {status} {shadow.get('option_type', '?')} "
+        f"{_fmt_opt(shadow.get('strike'), '.2f')} "
+        f"({_fmt_opt(shadow.get('otm_pct'), '.1f', '% OTM')}) | "
+        f"notional Rs.{_fmt_opt(shadow.get('notional_rupees'), ',.2f')} | "
+        f"cost Rs.{_fmt_opt(shadow.get('entry_premium_rupees'), ',.2f')} "
+        f"({_fmt_opt(shadow.get('entry_cost_pct'), '.3f', '%')}) | "
+        f"value Rs.{_fmt_opt(value, ',.2f')} | "
+        f"benefit Rs.{_fmt_opt(benefit, ',.2f')} | "
+        f"net P&L Rs.{_fmt_opt(pnl, ',.2f')} "
+        f"({_fmt_opt(shadow.get('hedge_pnl_pct_notional'), '+.3f', '% notional')}) | "
+        f"spot {_fmt_opt(shadow.get('mark_spot'), '.2f')} "
+        f"({_fmt_opt(shadow.get('underlying_move_pct'), '+.2f', '%')})"
+    )
+    if isinstance(impact, dict) and impact:
+        text += (
+            f" | account impact Rs.{_fmt_opt(impact.get('shadow_hedge_net_pnl_rupees'), ',.2f')} "
+            f"({_fmt_opt(impact.get('shadow_hedge_net_pnl_pct_capital'), '+.3f', '% cap')}) "
+            f"| day Rs.{_fmt_opt(impact.get('shadow_hedge_day_pnl_unhedged_rupees'), ',.2f')}"
+            f"->{_fmt_opt(impact.get('shadow_hedge_day_pnl_with_hedge_rupees'), ',.2f')}"
+        )
+    if status == "CLOSED" and shadow.get("close_reason"):
+        text += f" | close={shadow.get('close_reason')}"
+    return text

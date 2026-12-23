@@ -114,8 +114,10 @@ from constituent_impact import (fetch_constituent_impacts,
                                  format_constituent_impact,
                                  format_constituent_detail,
                                  fetch_constituent_breakouts)
-from soft_observability import (compute_basis_arbitrage,
+from soft_observability import (close_shadow_hedge,
+                                compute_basis_arbitrage,
                                 compute_gap_from_prev_close,
+                                compute_hedge_overlay_impact,
                                 compute_index_correlation,
                                 compute_option_movement,
                                 compute_option_positioning,
@@ -127,7 +129,10 @@ from soft_observability import (compute_basis_arbitrage,
                                 format_basket_hedge,
                                 format_flows,
                                 format_option_positioning,
+                                format_shadow_hedge,
                                 format_whiplash,
+                                mark_shadow_hedge,
+                                open_shadow_hedge,
                                 rebalance_window)
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -1244,6 +1249,14 @@ class LivePaperTrader:
         self.arbitrage_latest: dict[str, dict] = {i: {} for i in self.indices}
         self.basket_hedge_latest: dict[str, dict] = {i: {} for i in self.indices}
         self.whiplash_latest: dict[str, dict] = {i: {} for i in self.indices}
+        # Paper-only shadow hedge accounting (log-only; never touches the
+        # expE trade ledger or live orders): one candidate hedge per index,
+        # marked with the Black-Scholes VIX/spot proxy.
+        self.shadow_hedge_active: dict[str, Optional[dict]] = {
+            i: None for i in self.indices}
+        self.shadow_hedge_closed_history: list[dict] = []
+        self.shadow_hedge_latest: dict[str, dict] = {
+            i: {} for i in self.indices}
         self.option_positioning: dict[str, dict] = {}
         self._last_option_positioning_fetch: Optional[datetime] = None
         # OI history for build-up type classification (log-only, soft),
@@ -2055,6 +2068,13 @@ class LivePaperTrader:
                     logging.info(format_whiplash(index, whip))
                 elif whip:
                     logging.debug(format_whiplash(index, whip))
+            # Paper-only cost/benefit/P&L tracker for the candidate hedge.
+            try:
+                self._update_shadow_hedge(
+                    index, hedge, spot=spot, vix_pct=self.india_vix,
+                    log=log, now=now_ist())
+            except Exception as exc:
+                logging.debug("Shadow hedge update failed for %s: %s", index, exc)
             return {
                 "arb": arb, "hedge": hedge, "whiplash": whip,
                 "gap": gap, "corr": corr,
@@ -2063,6 +2083,130 @@ class LivePaperTrader:
             logging.debug("Hedge/whiplash analysis failed for %s: %s",
                           index, exc)
             return {}
+
+    def _shadow_hedge_notional(self) -> float:
+        """Per-index proxy notional: equal share of day-start capital."""
+        try:
+            cap = float(self.day_start_capital or self.capital or 0.0)
+            n = max(1, len(self.indices))
+            return max(0.0, cap / n)
+        except Exception:
+            return 0.0
+
+    def _shadow_hedge_context(self) -> dict:
+        """Aggregate paper shadow hedge cost/benefit and P&L impact."""
+        try:
+            active_map = getattr(self, "shadow_hedge_active", {}) or {}
+            active = [p for p in active_map.values()
+                      if isinstance(p, dict) and p]
+            closed = getattr(self, "shadow_hedge_closed_history", []) or []
+            return compute_hedge_overlay_impact(
+                active, closed,
+                actual_day_pnl=getattr(self, "day_realized_pnl", 0.0),
+                actual_total_pnl=getattr(self, "realized_pnl", 0.0),
+                day_start_capital=getattr(self, "day_start_capital", None))
+        except Exception as exc:
+            logging.debug("Shadow hedge context failed: %s", exc)
+            return {}
+
+    def _update_shadow_hedge(self, index: str, hedge: Optional[dict], *,
+                             spot: Optional[float],
+                             vix_pct: Optional[float],
+                             log: bool = False,
+                             now: Optional[datetime] = None) -> dict:
+        """Mark/open the paper-only shadow hedge. Never gates or trades."""
+        if not getattr(self.cfg, "soft_observability", False):
+            return {}
+        try:
+            ts = now or now_ist()
+            spot_f = float(spot) if spot is not None else None
+            if spot_f is None or not np.isfinite(spot_f) or spot_f <= 0:
+                return {}
+            vix_f = (float(vix_pct) if vix_pct is not None
+                     and np.isfinite(float(vix_pct)) else None)
+            latest: dict = {}
+            active_map = getattr(self, "shadow_hedge_active", None)
+            if active_map is None:
+                active_map = {i: None for i in self.indices}
+                self.shadow_hedge_active = active_map
+            latest_map = getattr(self, "shadow_hedge_latest", None)
+            if latest_map is None:
+                latest_map = {i: {} for i in self.indices}
+                self.shadow_hedge_latest = latest_map
+            closed_hist = getattr(self, "shadow_hedge_closed_history", None)
+            if closed_hist is None:
+                closed_hist = []
+                self.shadow_hedge_closed_history = closed_hist
+            active = active_map.get(index)
+            if active:
+                marked = mark_shadow_hedge(active, spot=spot_f, vix_pct=vix_f,
+                                           now=ts)
+                if marked is not None:
+                    if marked.get("expired"):
+                        closed = close_shadow_hedge(
+                            active, spot=spot_f, vix_pct=vix_f, now=ts,
+                            reason="expiry")
+                        if closed is not None:
+                            closed_hist.append(closed)
+                            active_map[index] = None
+                            latest = closed
+                            if log:
+                                logging.info(format_shadow_hedge(
+                                    index, closed, self._shadow_hedge_context()))
+                    else:
+                        active_map[index] = marked
+                        latest = marked
+                        if log:
+                            logging.info(format_shadow_hedge(
+                                index, marked, self._shadow_hedge_context()))
+            if active_map.get(index) is None:
+                hedge_d = hedge if isinstance(hedge, dict) else {}
+                if hedge_d.get("hedged_basket_makes_sense"):
+                    opened = open_shadow_hedge(
+                        index, hedge_d, spot=spot_f, vix_pct=vix_f,
+                        notional_rupees=self._shadow_hedge_notional(), now=ts)
+                    if opened is not None:
+                        marked = mark_shadow_hedge(
+                            opened, spot=spot_f, vix_pct=vix_f, now=ts) or opened
+                        active_map[index] = marked
+                        latest = marked
+                        if log:
+                            logging.info(format_shadow_hedge(
+                                index, marked, self._shadow_hedge_context()))
+            if latest:
+                latest_map[index] = latest
+            return latest
+        except Exception as exc:
+            logging.debug("Shadow hedge update failed for %s: %s", index, exc)
+            return {}
+
+    def _close_shadow_hedges(self, reason: str = "session_end",
+                             now: Optional[datetime] = None) -> None:
+        """Liquidate paper shadow hedges at session end/shutdown (fail-open)."""
+        try:
+            ts = now or now_ist()
+            active_map = getattr(self, "shadow_hedge_active", None) or {}
+            spot_map = getattr(self, "last_spot_price", None) or {}
+            for index in list(active_map):
+                active = active_map.get(index)
+                if not active:
+                    continue
+                spot = (spot_map.get(index)
+                        or active.get("mark_spot") or active.get("entry_spot"))
+                closed = close_shadow_hedge(
+                    active, spot=spot,
+                    vix_pct=getattr(self, "india_vix", None) or active.get("mark_vix")
+                    or active.get("entry_vix"), now=ts, reason=reason)
+                # Clear the active slot BEFORE aggregating/logging so the
+                # closed position is not counted twice (active + closed).
+                self.shadow_hedge_active[index] = None
+                if closed is not None:
+                    self.shadow_hedge_closed_history.append(closed)
+                    self.shadow_hedge_latest[index] = closed
+                    logging.info(format_shadow_hedge(
+                        index, closed, self._shadow_hedge_context()))
+        except Exception as exc:
+            logging.debug("Close shadow hedges failed: %s", exc)
 
     def _record_soft_candle(self, index: str, curr: pd.Series, prev: pd.Series,
                             df: pd.DataFrame, candle_start: datetime) -> None:
@@ -2286,6 +2430,69 @@ class LivePaperTrader:
                 if hedge.get("option_move_major"):
                     alerts.append("basket_on_"
                                   f"{hedge.get('hedge_verdict') or 'option_move'}")
+            shadow = (getattr(self, "shadow_hedge_latest", {}) or {}).get(index) or {}
+            if shadow:
+                shadow_closed = str(shadow.get("status", "")).upper() == "CLOSED"
+                shadow_pnl = (shadow.get("realized_pnl_rupees") if shadow_closed
+                              else shadow.get("hedge_pnl_rupees"))
+                out.update({
+                    "shadow_hedge_status": shadow.get("status"),
+                    "shadow_hedge_instrument": shadow.get("hedge_instrument"),
+                    "shadow_hedge_option_type": shadow.get("option_type"),
+                    "shadow_hedge_side": shadow.get("side"),
+                    "shadow_hedge_strike": shadow.get("strike"),
+                    "shadow_hedge_notional_rupees": shadow.get(
+                        "notional_rupees"),
+                    "shadow_hedge_cost_rupees": shadow.get(
+                        "entry_premium_rupees"),
+                    "shadow_hedge_cost_pct": shadow.get("entry_cost_pct"),
+                    "shadow_hedge_value_rupees": (
+                        shadow.get("exit_value_rupees") if shadow_closed
+                        else shadow.get("market_value_rupees")),
+                    "shadow_hedge_benefit_rupees": (
+                        shadow.get("realized_benefit_rupees") if shadow_closed
+                        else shadow.get("hedge_benefit_rupees")),
+                    "shadow_hedge_position_pnl_rupees": shadow_pnl,
+                    "shadow_hedge_position_pnl_pct_notional": (
+                        shadow.get("realized_pnl_pct_notional") if shadow_closed
+                        else shadow.get("hedge_pnl_pct_notional")),
+                    "shadow_hedge_underlying_move_pct": shadow.get(
+                        "underlying_move_pct"),
+                    "shadow_hedge_entry_verdict": shadow.get("entry_verdict"),
+                    "shadow_hedge_close_reason": shadow.get("close_reason"),
+                })
+                if not shadow_closed:
+                    alerts.append("shadow_hedge_active")
+                if shadow_pnl is not None and float(shadow_pnl) > 0:
+                    alerts.append("shadow_hedge_profitable")
+            impact = self._shadow_hedge_context()
+            if impact:
+                out.update({
+                    "shadow_hedge_cost_total_rupees": impact.get(
+                        "shadow_hedge_cost_rupees"),
+                    "shadow_hedge_cost_total_pct_capital": impact.get(
+                        "shadow_hedge_cost_pct_capital"),
+                    "shadow_hedge_benefit_total_rupees": impact.get(
+                        "shadow_hedge_benefit_rupees"),
+                    "shadow_hedge_benefit_total_pct_capital": impact.get(
+                        "shadow_hedge_benefit_pct_capital"),
+                    "shadow_hedge_net_benefit_rupees": impact.get(
+                        "shadow_hedge_net_benefit_rupees"),
+                    "shadow_hedge_benefit_cost_ratio": impact.get(
+                        "shadow_hedge_benefit_cost_ratio"),
+                    "shadow_hedge_net_pnl_rupees": impact.get(
+                        "shadow_hedge_net_pnl_rupees"),
+                    "shadow_hedge_net_pnl_pct_capital": impact.get(
+                        "shadow_hedge_net_pnl_pct_capital"),
+                    "shadow_hedge_day_pnl_unhedged_rupees": impact.get(
+                        "shadow_hedge_day_pnl_unhedged_rupees"),
+                    "shadow_hedge_day_pnl_with_hedge_rupees": impact.get(
+                        "shadow_hedge_day_pnl_with_hedge_rupees"),
+                    "shadow_hedge_total_pnl_unhedged_rupees": impact.get(
+                        "shadow_hedge_total_pnl_unhedged_rupees"),
+                    "shadow_hedge_total_pnl_with_hedge_rupees": impact.get(
+                        "shadow_hedge_total_pnl_with_hedge_rupees"),
+                })
             whip = self.whiplash_latest.get(index) or {}
             if whip:
                 out.update({
@@ -2421,6 +2628,39 @@ class LivePaperTrader:
                 row[f"soft_{key}_hedged_basket_makes_sense"] = hedge.get(
                     "hedged_basket_makes_sense")
                 row[f"soft_{key}_hedge_basis_risk"] = hedge.get("basis_risk")
+                shadow = (getattr(self, "shadow_hedge_latest", {}) or {}).get(index) or {}
+                shadow_closed = str(shadow.get("status", "")).upper() == "CLOSED"
+                row[f"soft_{key}_shadow_hedge_status"] = (
+                    shadow.get("status") or "NONE")
+                row[f"soft_{key}_shadow_hedge_instrument"] = shadow.get(
+                    "hedge_instrument")
+                row[f"soft_{key}_shadow_hedge_option_type"] = shadow.get(
+                    "option_type")
+                row[f"soft_{key}_shadow_hedge_strike"] = shadow.get("strike")
+                row[f"soft_{key}_shadow_hedge_notional_rupees"] = shadow.get(
+                    "notional_rupees")
+                row[f"soft_{key}_shadow_hedge_cost_rupees"] = shadow.get(
+                    "entry_premium_rupees")
+                row[f"soft_{key}_shadow_hedge_cost_pct"] = shadow.get(
+                    "entry_cost_pct")
+                row[f"soft_{key}_shadow_hedge_value_rupees"] = (
+                    shadow.get("exit_value_rupees") if shadow_closed
+                    else shadow.get("market_value_rupees"))
+                row[f"soft_{key}_shadow_hedge_benefit_rupees"] = (
+                    shadow.get("realized_benefit_rupees") if shadow_closed
+                    else shadow.get("hedge_benefit_rupees"))
+                row[f"soft_{key}_shadow_hedge_pnl_rupees"] = (
+                    shadow.get("realized_pnl_rupees") if shadow_closed
+                    else shadow.get("hedge_pnl_rupees"))
+                row[f"soft_{key}_shadow_hedge_pnl_pct_notional"] = (
+                    shadow.get("realized_pnl_pct_notional") if shadow_closed
+                    else shadow.get("hedge_pnl_pct_notional"))
+                row[f"soft_{key}_shadow_hedge_underlying_move_pct"] = (
+                    shadow.get("underlying_move_pct"))
+                row[f"soft_{key}_shadow_hedge_entry_verdict"] = shadow.get(
+                    "entry_verdict")
+                row[f"soft_{key}_shadow_hedge_close_reason"] = shadow.get(
+                    "close_reason")
                 whip = self.whiplash_latest.get(index) or {}
                 row[f"soft_{key}_whiplash_score"] = whip.get(
                     "whiplash_score")
@@ -2438,6 +2678,10 @@ class LivePaperTrader:
                 row[f"soft_{key}_is_expiry_day"] = cal.get("is_expiry_day")
                 row[f"soft_{key}_is_monthly_expiry"] = cal.get(
                     "is_monthly_expiry")
+            impact = self._shadow_hedge_context()
+            if impact:
+                for imp_key, imp_val in impact.items():
+                    row[f"soft_{imp_key}"] = imp_val
             flow = self.flow_snapshot or {}
             row["soft_fii_net_cr"] = flow.get("fii_net_cr")
             row["soft_dii_net_cr"] = flow.get("dii_net_cr")
@@ -5217,10 +5461,17 @@ class LivePaperTrader:
                     for key, val in row.items():
                         if key not in existing.columns:
                             existing[key] = np.nan
-                        # A column first written as empty is read back as
-                        # float64; assigning a later string (session_end, an
-                        # event label) would raise. Widen it to object first.
-                        if isinstance(val, str) and existing[key].dtype != object:
+                        # A column first written as empty (or newly added in
+                        # this write) is float64; assigning a string or bool
+                        # (e.g. session_end, soft basis_alert) would raise
+                        # "Invalid value ... for dtype 'float64'". Widen to
+                        # object first. Also widen bool columns before None.
+                        needs_object = (
+                            (isinstance(val, (str, bool))
+                             and existing[key].dtype != object)
+                            or (val is None
+                                and str(existing[key].dtype) == "bool"))
+                        if needs_object:
                             existing[key] = existing[key].astype(object)
                         existing.at[idx, key] = val
                     existing.to_csv(path, index=False, encoding="utf-8")
@@ -5386,6 +5637,7 @@ class LivePaperTrader:
                     f"Day P&L Rs.{day_pnl:,.0f} | Balance Rs.{self.capital:,.0f}"
                 )
                 # Session summary for the CLOSING day, before the counters reset.
+                self._close_shadow_hedges("day_roll", now_ist())
                 self._day_session_end = now_ist()
                 self._write_daily_row(self.current_day)
                 self.current_day = today
@@ -5429,6 +5681,9 @@ class LivePaperTrader:
                 self.arbitrage_latest = {i: {} for i in self.indices}
                 self.basket_hedge_latest = {i: {} for i in self.indices}
                 self.whiplash_latest = {i: {} for i in self.indices}
+                self.shadow_hedge_active = {i: None for i in self.indices}
+                self.shadow_hedge_closed_history = []
+                self.shadow_hedge_latest = {i: {} for i in self.indices}
                 self._last_option_positioning_fetch = None
                 self._last_flow_attempt_date = None
                 logging.info("[DAY] New session %s | capital Rs.%.2f | daily loss limit Rs.%.2f",
@@ -5862,6 +6117,7 @@ class LivePaperTrader:
             else:
                 logging.info("[EOD] Session end %s reached; exiting cleanly.",
                              self.cfg.session_end.strftime('%H:%M'))
+            self._close_shadow_hedges("session_end", now_ist())
             self._day_session_end = now_ist()
             self._write_daily_row(self.current_day)
             self.running = False
@@ -6034,6 +6290,7 @@ class LivePaperTrader:
             self._square_off("shutdown")
         except Exception:
             logging.exception("Square-off during shutdown failed.")
+        self._close_shadow_hedges("shutdown", now_ist())
         self._day_session_end = now_ist()
         self._write_daily_row(self.current_day)
         try:

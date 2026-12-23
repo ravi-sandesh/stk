@@ -3,6 +3,9 @@
 import importlib.util
 import os
 import sys
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
 
 import pandas as pd
 
@@ -198,6 +201,114 @@ def test_constituent_dispersion():
           f"{snap['ff_breadth_pct']} vs {snap['breadth_pct']}")
 
 
+def test_shadow_hedge_accounting():
+    now = datetime(2026, 12, 23, 10, 0)
+    hedge = {
+        "hedged_basket_makes_sense": True,
+        "hedge_instrument": "index_put",
+        "basket_signal": "long_constituents",
+        "hedge_verdict": "hedged_basket_makes_sense_on_option_move_proxy",
+        "basis_risk": "moderate",
+        "option_move_major": True,
+    }
+    pos = so.open_shadow_hedge(
+        "NIFTY", hedge, spot=25000.0, vix_pct=15.0,
+        notional_rupees=250000.0, now=now)
+    check("shadow put opens", pos is not None and pos["status"] == "ACTIVE",
+          str(pos))
+    check("shadow put uses PE and strike below spot",
+          pos["option_type"] == "PE" and pos["strike"] < 25000.0)
+    check("shadow put notional scaling",
+          abs(pos["units"] - 10.0) < 1e-6
+          and pos["entry_premium_rupees"] > 0.0
+          and abs(pos["entry_premium_rupees"]
+                  - pos["units"] * pos["entry_premium_pts"]) < 0.05,
+          str(pos))
+
+    call_hedge = dict(hedge, hedge_instrument="index_call",
+                      basket_signal="short_constituents")
+    call_pos = so.open_shadow_hedge(
+        "NIFTY", call_hedge, spot=25000.0, vix_pct=15.0,
+        notional_rupees=250000.0, now=now)
+    check("shadow call opens above spot",
+          call_pos is not None and call_pos["option_type"] == "CE"
+          and call_pos["strike"] > 25000.0
+          and call_pos["side"] == "long_call", str(call_pos))
+
+    # Time decay: same spot later -> option loses value, no intrinsic benefit.
+    decayed = so.mark_shadow_hedge(
+        pos, spot=25000.0, vix_pct=15.0, now=now + timedelta(days=3))
+    check("shadow hedge marks theta decay",
+          decayed is not None and decayed["hedge_pnl_rupees"] < 0.0
+          and decayed["hedge_benefit_rupees"] == 0.0,
+          str(decayed))
+
+    # Adverse move through the 5% OTM strike -> intrinsic protection pays.
+    marked = so.mark_shadow_hedge(
+        pos, spot=23000.0, vix_pct=20.0, now=now + timedelta(days=3))
+    check("shadow put pays on adverse move",
+          marked is not None and marked["underlying_move_pct"] == -8.0
+          and marked["hedge_benefit_rupees"] > 0.0
+          and marked["hedge_pnl_rupees"] > 0.0,
+          str(marked))
+    closed = so.close_shadow_hedge(
+        marked, spot=23000.0, vix_pct=20.0, now=now + timedelta(days=3),
+        reason="test_close")
+    check("shadow hedge closes and freezes P&L",
+          closed is not None and closed["status"] == "CLOSED"
+          and closed["realized_pnl_rupees"] is not None
+          and closed["realized_benefit_rupees"] is not None
+          and closed["close_reason"] == "test_close", str(closed))
+
+    # Failed-open edge cases.
+    check("shadow open ignores non-actionable hedge",
+          so.open_shadow_hedge(
+              "NIFTY", dict(hedge, hedged_basket_makes_sense=False),
+              spot=25000.0, vix_pct=15.0, notional_rupees=250000.0) is None)
+    check("shadow open fails without spot/vix",
+          so.open_shadow_hedge(
+              "NIFTY", hedge, spot=None, vix_pct=15.0,
+              notional_rupees=250000.0) is None
+          and so.open_shadow_hedge(
+              "NIFTY", hedge, spot=25000.0, vix_pct=None,
+              notional_rupees=250000.0) is None)
+    check("shadow mark/close fail-open on None",
+          so.mark_shadow_hedge(None, spot=25000.0) is None
+          and so.close_shadow_hedge(None, spot=25000.0) is None)
+
+    active_now = so.mark_shadow_hedge(
+        pos, spot=25500.0, vix_pct=15.0, now=now + timedelta(days=1))
+    impact = so.compute_hedge_overlay_impact(
+        [active_now], [closed], actual_day_pnl=1234.0,
+        actual_total_pnl=5000.0, day_start_capital=500000.0)
+    expected_net = (active_now["hedge_pnl_rupees"]
+                    + closed["realized_pnl_rupees"])
+    expected_cost = (active_now["entry_premium_rupees"]
+                     + closed["entry_premium_rupees"])
+    expected_benefit = (active_now["hedge_benefit_rupees"]
+                        + closed["realized_benefit_rupees"])
+    check("overlay aggregates cost/benefit/net",
+          abs(impact["shadow_hedge_cost_rupees"] - expected_cost) < 0.05
+          and abs(impact["shadow_hedge_benefit_rupees"] - expected_benefit) < 0.05
+          and abs(impact["shadow_hedge_net_pnl_rupees"] - expected_net) < 0.05,
+          str(impact))
+    check("overlay computes total/day P&L with hedge",
+          abs(impact["shadow_hedge_day_pnl_with_hedge_rupees"]
+              - (1234.0 + expected_net)) < 0.05
+          and abs(impact["shadow_hedge_total_pnl_with_hedge_rupees"]
+                  - (5000.0 + expected_net)) < 0.05
+          and impact["shadow_hedge_net_pnl_pct_capital"] is not None
+          and impact["shadow_hedge_cost_pct_capital"] is not None
+          and impact["shadow_hedge_benefit_pct_capital"] is not None,
+          str(impact))
+    empty = so.compute_hedge_overlay_impact([])
+    check("overlay empty is neutral",
+          empty.get("shadow_hedge_cost_rupees") == 0.0
+          and empty.get("shadow_hedge_net_pnl_rupees") == 0.0
+          and empty.get("shadow_hedge_day_pnl_with_hedge_rupees") == 0.0,
+          str(empty))
+
+
 def test_expE_soft_signal_fields_integration():
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "live_kite_api_paper_trading_expE.py")
@@ -268,6 +379,30 @@ def test_expE_soft_signal_fields_integration():
     d._daily_closes_cache = {"NIFTY": None}
     d._today_open = {"NIFTY": 25000.0}
     d._prev_close = {"NIFTY": 24980.0}
+    d.last_spot_price = {"NIFTY": 22500.0}
+    d.india_vix = 20.0
+    d.day_start_capital = 500000.0
+    d.day_realized_pnl = 1234.0
+    d.realized_pnl = 5000.0
+    d.shadow_hedge_active = {"NIFTY": None}
+    d.shadow_hedge_closed_history = []
+    d.shadow_hedge_latest = {"NIFTY": {}}
+    for _m in ("_update_shadow_hedge", "_shadow_hedge_notional",
+               "_shadow_hedge_context", "_close_shadow_hedges"):
+        setattr(d, _m, mod.LivePaperTrader.__dict__[_m].__get__(d, mod.LivePaperTrader))
+    opened = d._update_shadow_hedge(
+        "NIFTY", d.basket_hedge_latest["NIFTY"], spot=25000.0,
+        vix_pct=13.5, log=False, now=datetime(2026, 12, 23, 10, 0))
+    check("expE opens shadow hedge on candidate",
+          opened is not None and opened.get("status") == "ACTIVE"
+          and d.shadow_hedge_active["NIFTY"] is not None, str(opened))
+    marked = d._update_shadow_hedge(
+        "NIFTY", None, spot=22500.0, vix_pct=20.0, log=False,
+        now=datetime(2026, 12, 25, 10, 0))
+    check("expE marks shadow hedge to market",
+          marked is not None and marked.get("status") == "ACTIVE"
+          and marked.get("hedge_benefit_rupees", 0.0) > 0.0
+          and marked.get("hedge_pnl_rupees", 0.0) > 0.0, str(marked))
     d._calendar_context = lambda idx: {
         "nearest_expiry": "2026-12-24", "days_to_expiry": 1,
         "is_expiry_day": False, "is_monthly_expiry": False,
@@ -292,11 +427,21 @@ def test_expE_soft_signal_fields_integration():
     check("soft fields include whiplash",
           fields.get("whiplash_level") == "ELEVATED"
           and fields.get("whiplash_score") == 35.0)
-    check("soft alerts include basis/hedge/whiplash/major move",
+    check("soft fields include shadow hedge cost/benefit/P&L",
+          fields.get("shadow_hedge_status") == "ACTIVE"
+          and fields.get("shadow_hedge_cost_rupees", 0.0) > 0.0
+          and fields.get("shadow_hedge_benefit_rupees", 0.0) > 0.0
+          and fields.get("shadow_hedge_net_pnl_rupees", 0.0) > 0.0
+          and fields.get("shadow_hedge_cost_total_rupees", 0.0) > 0.0
+          and fields.get("shadow_hedge_day_pnl_unhedged_rupees") == 1234.0
+          and fields.get("shadow_hedge_day_pnl_with_hedge_rupees", 0.0) > 1234.0,
+          str({k: v for k, v in fields.items() if "shadow" in k}))
+    check("soft alerts include basis/hedge/whiplash/major/shadow move",
           all(part in fields["soft_alerts"] for part in (
               "basis_index_cheap", "hedged_basket_candidate",
-              "whiplash_ELEVATED", "option_move_major")),
-          fields["soft_alerts"])
+              "whiplash_ELEVATED", "option_move_major",
+              "shadow_hedge_active", "shadow_hedge_profitable")),
+          fields.get("soft_alerts"))
     # Also ensure the per-day CSV summary exposes the new fields.
     d.option_positioning = {"NIFTY": d.option_positioning["NIFTY"]}
     d.soft_observability_off = True
@@ -307,6 +452,95 @@ def test_expE_soft_signal_fields_integration():
           == "hedged_basket_makes_sense_on_option_move_proxy"
           and row.get("soft_nifty_whiplash_level") == "ELEVATED",
           str({k: v for k, v in row.items() if "basis_pp" in k or "whiplash" in k}))
+    check("daily row includes shadow cost/benefit/P&L and account impact",
+          row.get("soft_nifty_shadow_hedge_status") == "ACTIVE"
+          and row.get("soft_nifty_shadow_hedge_cost_rupees", 0.0) > 0.0
+          and row.get("soft_nifty_shadow_hedge_benefit_rupees", 0.0) > 0.0
+          and row.get("soft_shadow_hedge_cost_rupees", 0.0) > 0.0
+          and row.get("soft_shadow_hedge_net_pnl_rupees", 0.0) > 0.0
+          and row.get("soft_shadow_hedge_day_pnl_unhedged_rupees") == 1234.0
+          and row.get("soft_shadow_hedge_day_pnl_with_hedge_rupees", 0.0) > 1234.0
+          and row.get("soft_shadow_hedge_cost_pct_capital") is not None
+          and row.get("soft_shadow_hedge_benefit_cost_ratio") is not None,
+          str({k: v for k, v in row.items() if "shadow" in k}))
+    # Session-end close must not double-count active + closed in the overlay.
+    d._close_shadow_hedges("test_close", now=datetime(2026, 12, 23, 15, 40))
+    closed_row = mod.LivePaperTrader._soft_daily_row(d)
+    check("expE closes shadow hedge at session end without double count",
+          d.shadow_hedge_active["NIFTY"] is None
+          and len(d.shadow_hedge_closed_history) == 1
+          and d.shadow_hedge_latest["NIFTY"].get("status") == "CLOSED"
+          and closed_row.get("soft_shadow_hedge_active_count") == 0
+          and closed_row.get("soft_shadow_hedge_closed_count") == 1
+          and abs(closed_row.get("soft_shadow_hedge_cost_rupees", 0.0)
+                  - row.get("soft_shadow_hedge_cost_rupees", 0.0)) < 0.05,
+          str({k: v for k, v in closed_row.items() if "shadow" in k}))
+
+
+def test_daily_row_upsert_bool_soft_fields():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "live_kite_api_paper_trading_expE.py")
+    spec = importlib.util.spec_from_file_location("expE_daily_test_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["expE_daily_test_mod"] = mod
+    spec.loader.exec_module(mod)
+
+    class _Dummy:
+        pass
+
+    d = _Dummy()
+    d.cfg = mod.StrategyConfig(soft_observability=True)
+    d.tag = "expE"
+    d.indices = ["NIFTY"]
+    tmpdir = tempfile.mkdtemp(prefix="expE_daily_")
+    d._daily_csv_path = str(Path(tmpdir) / "expE_daily.csv")
+    d._signals_csv_path = str(Path(tmpdir) / "expE_signals.csv")
+    d._day_stats = lambda day: (0, 0.0)
+    d.trades_today = 0
+    d.day_realized_pnl = 0.0
+    d._day_session_start = datetime(2026, 12, 23, 9, 15)
+    d._day_session_end = None
+    d._day_reconnects = 0
+    d._force_reconnects_today = 0
+    d._day_rest_fallbacks = 0
+    d._day_reprimes = 0
+    d._day_warmup_misses = 0
+    d._warmup_ok = {"NIFTY": True}
+    d._day_missed_candles = 0
+    d._day_drift_bars = 0
+    d._day_drift_dhigh = 0.0
+    d._day_drift_dlow = 0.0
+    d._day_reconcile_bars = 0
+    d._day_reconcile_misses = 0
+    d._day_max_dd = 0.0
+    d._day_max_dd_pct = 0.0
+    d.capital = 500000.0
+    d.trading_halted_today = False
+    d.halt_reason = ""
+    d._day_open_gap = {"NIFTY": None}
+    d._global_index_daily_row = lambda: {}
+    soft_rows = [{}]
+    d._soft_daily_row = lambda: soft_rows[0]
+    import threading
+    d._csv_lock = threading.Lock()
+    d._write_daily_row = mod.LivePaperTrader.__dict__["_write_daily_row"].__get__(
+        d, mod.LivePaperTrader)
+
+    # First write has no soft columns; second adds bool columns (the schema
+    # migration path that failed with "Invalid value 'False' for float64").
+    d._write_daily_row("2026-12-23")
+    soft_rows[0] = {
+        "soft_nifty_basis_alert": False,
+        "soft_nifty_hedged_basket_makes_sense": True,
+        "soft_nifty_option_move_major": False,
+    }
+    d._write_daily_row("2026-12-23")
+    df = pd.read_csv(d._daily_csv_path)
+    check("daily upsert widens new bool soft columns",
+          len(df) == 1
+          and bool(df.iloc[0]["soft_nifty_hedged_basket_makes_sense"]) is True
+          and bool(df.iloc[0]["soft_nifty_basis_alert"]) is False,
+          str(df[[c for c in df.columns if "soft_" in c]].to_dict("records")))
 
 
 def main():
@@ -315,7 +549,9 @@ def main():
     test_hedge_cost_and_basket_verdict()
     test_whiplash_risk()
     test_constituent_dispersion()
+    test_shadow_hedge_accounting()
     test_expE_soft_signal_fields_integration()
+    test_daily_row_upsert_bool_soft_fields()
     if FAILS:
         print(f"\n{len(FAILS)} FAILED: {FAILS}")
         return 1

@@ -207,6 +207,17 @@ def expE_soft_analysis(signal_csv: Path, trade_csv: Path,
         "hedged_basket_makes_sense", "hedge_basis_risk",
         "whiplash_score", "whiplash_level", "hedge_tier",
         "insurance_cost_pct",
+        "shadow_hedge_status", "shadow_hedge_instrument",
+        "shadow_hedge_option_type", "shadow_hedge_strike",
+        "shadow_hedge_notional_rupees", "shadow_hedge_cost_rupees",
+        "shadow_hedge_cost_pct", "shadow_hedge_value_rupees",
+        "shadow_hedge_benefit_rupees", "shadow_hedge_position_pnl_rupees",
+        "shadow_hedge_position_pnl_pct_notional",
+        "shadow_hedge_entry_verdict", "shadow_hedge_close_reason",
+        "shadow_hedge_cost_total_rupees", "shadow_hedge_benefit_total_rupees",
+        "shadow_hedge_net_pnl_rupees", "shadow_hedge_net_pnl_pct_capital",
+        "shadow_hedge_day_pnl_with_hedge_rupees",
+        "shadow_hedge_total_pnl_with_hedge_rupees",
     ]
     present = [c for c in soft_cols if c in cols]
     result["signals_with_soft"] = len(sig)
@@ -297,6 +308,123 @@ def _daily_soft_snapshot(target_date: date) -> Optional[pd.Series]:
     if rows.empty:
         return None
     return rows.iloc[-1]
+
+
+def expE_shadow_hedge_summary(target_date: date) -> dict:
+    """Paper-only shadow hedge cost/benefit/P&L summary from expE_daily.csv.
+
+    The monitor is log-only: it never changes expE's ledger or sends orders.
+    All figures below are a counterfactual overlay using the Black-Scholes
+    VIX/spot proxy (5% OTM, ~7-day horizon, equal notional share per index).
+    """
+    path = BASE / "live_paper_trade_log_expE_daily.csv"
+    daily = _read_csv(path)
+    if daily is None or daily.empty or "day" not in daily.columns:
+        return {}
+    daily = daily.copy()
+    daily["_day"] = daily["day"].astype(str).str[:10]
+    daily = daily.drop_duplicates(subset=["_day"], keep="last")
+
+    def row_has_shadow(row) -> bool:
+        for c in ("soft_shadow_hedge_cost_rupees",
+                  "soft_shadow_hedge_active_count",
+                  "soft_nifty_shadow_hedge_status",
+                  "soft_banknifty_shadow_hedge_status"):
+            if c in row.index and pd.notna(row.get(c)):
+                return True
+        return False
+
+    target_rows = daily[daily["_day"] == target_date.isoformat()]
+    target_row = target_rows.iloc[-1] if not target_rows.empty else None
+    live = daily[daily["_day"] <= target_date.isoformat()]
+    live_shadow = live[live.apply(row_has_shadow, axis=1)] if not live.empty else live
+
+    def _num(row, col):
+        if row is None or col not in row.index:
+            return None
+        val = row.get(col)
+        if val is None or (isinstance(val, float) and pd.isna(val)):
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    def _extract(row) -> dict:
+        if row is None:
+            return {}
+        shadow_cols = (
+            "soft_shadow_hedge_cost_rupees",
+            "soft_shadow_hedge_active_count",
+            "soft_shadow_hedge_net_pnl_rupees",
+            "soft_nifty_shadow_hedge_status",
+            "soft_banknifty_shadow_hedge_status",
+        )
+        if not any(c in row.index and pd.notna(row.get(c))
+                   for c in shadow_cols):
+            return {}
+        return {
+            "active_count": _num(row, "soft_shadow_hedge_active_count"),
+            "closed_count": _num(row, "soft_shadow_hedge_closed_count"),
+            "cost": _num(row, "soft_shadow_hedge_cost_rupees"),
+            "cost_pct_capital": _num(row, "soft_shadow_hedge_cost_pct_capital"),
+            "benefit": _num(row, "soft_shadow_hedge_benefit_rupees"),
+            "benefit_pct_capital": _num(
+                row, "soft_shadow_hedge_benefit_pct_capital"),
+            "net_benefit": _num(row, "soft_shadow_hedge_net_benefit_rupees"),
+            "benefit_cost_ratio": _num(
+                row, "soft_shadow_hedge_benefit_cost_ratio"),
+            "net_pnl": _num(row, "soft_shadow_hedge_net_pnl_rupees"),
+            "net_pnl_pct_capital": _num(
+                row, "soft_shadow_hedge_net_pnl_pct_capital"),
+            "day_pnl_unhedged": (
+                _num(row, "soft_shadow_hedge_day_pnl_unhedged_rupees")
+                if _num(row, "soft_shadow_hedge_day_pnl_unhedged_rupees")
+                is not None else _num(row, "day_pnl")),
+            "day_pnl_with_hedge": _num(
+                row, "soft_shadow_hedge_day_pnl_with_hedge_rupees"),
+            "total_pnl_unhedged": _num(
+                row, "soft_shadow_hedge_total_pnl_unhedged_rupees"),
+            "total_pnl_with_hedge": _num(
+                row, "soft_shadow_hedge_total_pnl_with_hedge_rupees"),
+        }
+
+    target_info = _extract(target_row)
+    cum_cost = cum_benefit = cum_net = cum_actual_day = 0.0
+    activity_days = 0
+    for _, r in live_shadow.iterrows():
+        info = _extract(r)
+        cost = info.get("cost") or 0.0
+        benefit = info.get("benefit") or 0.0
+        net = info.get("net_pnl") or 0.0
+        day_actual = (info.get("day_pnl_unhedged")
+                      if info.get("day_pnl_unhedged") is not None
+                      else (_safe_num(r.get("day_pnl"))))
+        cum_cost += cost
+        cum_benefit += benefit
+        cum_net += net
+        cum_actual_day += day_actual
+        if (cost != 0.0 or benefit != 0.0 or net != 0.0
+                or (info.get("active_count") or 0) > 0
+                or (info.get("closed_count") or 0) > 0):
+            activity_days += 1
+    cumulative = {
+        "live_days": int(len(live_shadow)),
+        "activity_days": int(activity_days),
+        "cost": cum_cost,
+        "benefit": cum_benefit,
+        "net_benefit": cum_benefit - cum_cost,
+        "benefit_cost_ratio": ((cum_benefit / cum_cost)
+                               if cum_cost > 0 else None),
+        "net_pnl": cum_net,
+        "day_pnl_unhedged": cum_actual_day,
+        "day_pnl_with_hedge": cum_actual_day + cum_net,
+    }
+    return {
+        "has_shadow_data": bool(len(live_shadow) > 0),
+        "target": target_info,
+        "cumulative": cumulative,
+    }
 
 
 def fmt_money(x: Optional[float]) -> str:
@@ -479,7 +607,16 @@ def build_report(target_date: date) -> str:
                             "_hedge_cost_pct", "_hedged_basket_makes_sense",
                             "_hedge_basis_risk", "_whiplash_level",
                             "_whiplash_score", "_hedge_tier",
-                            "_insurance_cost_pct", "_dispersion_pct"))]
+                            "_insurance_cost_pct", "_dispersion_pct",
+                            "_shadow_hedge_status", "_shadow_hedge_instrument",
+                            "_shadow_hedge_option_type", "_shadow_hedge_strike",
+                            "_shadow_hedge_notional_rupees",
+                            "_shadow_hedge_cost_rupees", "_shadow_hedge_cost_pct",
+                            "_shadow_hedge_benefit_rupees",
+                            "_shadow_hedge_pnl_rupees",
+                            "_shadow_hedge_pnl_pct_notional",
+                            "_shadow_hedge_entry_verdict",
+                            "_shadow_hedge_close_reason"))]
             # Keep only the most informative subset (avoid duplicate suffixes
             # such as dispersion_pct matching both _dispersion_pct and
             # _basis_risk_dispersion_pct).
@@ -509,6 +646,58 @@ def build_report(target_date: date) -> str:
             for row_line in snapshot_lines:
                 line(row_line)
             line("")
+
+    # Paper-only shadow hedge: cost, protection benefit and counterfactual P&L.
+    shadow_summary = expE_shadow_hedge_summary(target_date)
+    if shadow_summary and shadow_summary.get("has_shadow_data"):
+        line("  Paper-only shadow hedge cost/benefit & total P&L impact "
+             "(log-only, counterfactual):")
+        line("    Proxy assumptions: 1.0x index-equivalent notional split equally "
+             "across configured indices;")
+        line("    5% OTM index option, ~7-day horizon, Black-Scholes with India "
+             "VIX/spot; no bid-ask/slippage;")
+        line("    real historical option premiums/greeks unavailable. expE's "
+             "ledger/orders are NOT changed.")
+        tgt = shadow_summary.get("target") or {}
+        if tgt:
+            line(f"    Target day {target_date.isoformat()}:")
+            line(f"      shadow positions: active={int(tgt.get('active_count') or 0)}"
+                 f", closed_today={int(tgt.get('closed_count') or 0)}")
+            line(f"      premium cost: Rs.{tgt.get('cost') if tgt.get('cost') is not None else 'n/a'}"
+                 f" ({tgt.get('cost_pct_capital') if tgt.get('cost_pct_capital') is not None else 'n/a'}% capital)"
+                 f"  |  intrinsic benefit: Rs.{tgt.get('benefit') if tgt.get('benefit') is not None else 'n/a'}"
+                 f" ({tgt.get('benefit_pct_capital') if tgt.get('benefit_pct_capital') is not None else 'n/a'}% capital)")
+            ratio = (f"{tgt.get('benefit_cost_ratio'):.2f}x"
+                     if tgt.get("benefit_cost_ratio") is not None else "n/a")
+            line(f"      net benefit (benefit-cost): Rs.{tgt.get('net_benefit') if tgt.get('net_benefit') is not None else 'n/a'}"
+                 f"  |  benefit/cost: {ratio}"
+                 f"  |  shadow option MTM P&L: Rs.{tgt.get('net_pnl') if tgt.get('net_pnl') is not None else 'n/a'}"
+                 f" ({tgt.get('net_pnl_pct_capital') if tgt.get('net_pnl_pct_capital') is not None else 'n/a'}% capital)")
+            line(f"      day P&L: actual Rs.{tgt.get('day_pnl_unhedged') if tgt.get('day_pnl_unhedged') is not None else 'n/a'}"
+                 f" -> with shadow hedge Rs.{tgt.get('day_pnl_with_hedge') if tgt.get('day_pnl_with_hedge') is not None else 'n/a'}"
+                 f"  |  total P&L: actual Rs.{tgt.get('total_pnl_unhedged') if tgt.get('total_pnl_unhedged') is not None else 'n/a'}"
+                 f" -> with shadow hedge Rs.{tgt.get('total_pnl_with_hedge') if tgt.get('total_pnl_with_hedge') is not None else 'n/a'}")
+        else:
+            line(f"    Target day {target_date.isoformat()}: no expE daily row "
+                 f"with shadow hedge fields yet.")
+        cum = shadow_summary.get("cumulative") or {}
+        if cum.get("live_days"):
+            ratio = (f"{cum.get('benefit_cost_ratio'):.2f}x"
+                     if cum.get("benefit_cost_ratio") is not None else "n/a")
+            line(f"    Live-day cumulative ({cum.get('live_days')} day(s) with "
+                 f"shadow fields, {cum.get('activity_days')} day(s) with hedge activity):")
+            line(f"      premium cost Rs.{cum.get('cost', 0.0):,.2f}  |  "
+                 f"intrinsic benefit Rs.{cum.get('benefit', 0.0):,.2f}  |  "
+                 f"benefit/cost {ratio}  |  net shadow MTM P&L "
+                 f"Rs.{cum.get('net_pnl', 0.0):+,.2f}")
+            line(f"      cumulative actual day P&L sum Rs.{cum.get('day_pnl_unhedged', 0.0):+,.2f}"
+                 f" -> with shadow hedge Rs.{cum.get('day_pnl_with_hedge', 0.0):+,.2f}"
+                 f" (impact Rs.{cum.get('net_pnl', 0.0):+,.2f})")
+        line("")
+    else:
+        line("  Paper-only shadow hedge: no live shadow fields recorded for "
+             "this date/window yet (will populate with the next daily write).")
+        line("")
 
     # ---- Insights ----
     line("-" * 72)
@@ -600,6 +789,37 @@ def build_report(target_date: date) -> str:
                     f"avg {mean_r:+.2f}R (log-only monitor; sample building)."
                 )
 
+    # Shadow hedge cost/benefit/P&L insight.
+    if shadow_summary and shadow_summary.get("has_shadow_data"):
+        tgt = shadow_summary.get("target") or {}
+        tgt_cost = tgt.get("cost") or 0.0
+        tgt_net = tgt.get("net_pnl") or 0.0
+        if tgt_cost > 0 or tgt_net != 0:
+            direction = "improved" if tgt_net > 0 else (
+                "reduced" if tgt_net < 0 else "left unchanged")
+            insights.append(
+                f"- Paper shadow hedge today cost Rs.{tgt_cost:,.2f} and returned "
+                f"Rs.{tgt.get('benefit') or 0.0:,.2f} intrinsic protection "
+                f"(net MTM Rs.{tgt_net:+,.2f}); it {direction} counterfactual "
+                f"expE day P&L (ledger unchanged).")
+        else:
+            insights.append(
+                "- No actionable basket-hedge candidate opened today; shadow "
+                "hedge cost/benefit/P&L impact is zero.")
+        cum = shadow_summary.get("cumulative") or {}
+        if cum.get("live_days") and (cum.get("activity_days") or 0) > 0:
+            insights.append(
+                f"- Over {cum['live_days']} live day(s), shadow hedges cost "
+                f"Rs.{cum.get('cost', 0.0):,.2f} with "
+                f"Rs.{cum.get('benefit', 0.0):,.2f} intrinsic benefit and "
+                f"net MTM P&L Rs.{cum.get('net_pnl', 0.0):+,.2f} "
+                f"(counterfactual day P&L {cum.get('day_pnl_unhedged', 0.0):+,.2f} "
+                f"-> {cum.get('day_pnl_with_hedge', 0.0):+,.2f}).")
+        else:
+            insights.append(
+                "- No live-day shadow hedge activity yet; keep accumulating "
+                "cost/benefit/P&L observations before judging the hedge.")
+
     if not insights:
         insights.append("- No statistically meaningful patterns detected today (sample too small).")
 
@@ -625,8 +845,10 @@ def build_report(target_date: date) -> str:
     line("     validated against simulated results.")
     line("  8. Track the new log-only arbitrage/basis, basket+option-hedge and whiplash/insurance")
     line("     fields across 20-30 trading days; keep them log-only until statistically validated.")
-    line("  9. Compare option-expiry/major-move days with basket-hedge verdicts to decide whether")
-    line("     constituent baskets plus index-option hedges deserve a paper-only shadow arm.")
+    line("  9. Review the paper shadow hedge ledger daily (cost, intrinsic benefit, benefit/cost,")
+    line("     MTM P&L and counterfactual day/total P&L); keep it log-only and never alter expE orders.")
+    line(" 10. After 20-30 trading days with hedge events, evaluate whether the shadow hedge improves")
+    line("     total and risk-adjusted P&L net of premium cost before promoting any hedge action.")
     line("")
 
     line("=" * 72)
