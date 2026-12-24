@@ -1333,9 +1333,9 @@ class LivePaperTrader:
             i: None for i in self.indices
         }
         self._last_daily_write: Optional[datetime] = None
-        # Best bid/ask seen for the active option token. Populated only when
-        # the tick payload carries depth (quote/full mode); MODE_LTP provides
-        # LTP only, so these stay empty until a tested MODE_FULL switch.
+        # Best bid/ask seen for the active option token. Populated from the
+        # MODE_FULL depth tick payload; falls back to LTP + slippage when depth
+        # is unavailable (e.g. before the first depth tick arrives).
         self.last_option_depth: dict[int, tuple] = {}
 
         # The trade CSV is the durable ledger: a restart must not reset capital
@@ -2848,10 +2848,8 @@ class LivePaperTrader:
             return
 
         if token in self.active_token_to_index:
-            # Best bid/ask when the tick payload carries depth (quote/full
-            # mode). In MODE_LTP there is no depth, so this stays empty - the
-            # columns in the ledger still exist for when MODE_FULL is enabled
-            # (a tested, separate change).
+            # Best bid/ask from MODE_FULL depth tick payload. Falls back to
+            # tick.get("bid") / tick.get("ask") when depth is absent.
             depth = tick.get("depth") or {}
             buy = depth.get("buy") or []
             sell = depth.get("sell") or []
@@ -3520,12 +3518,20 @@ class LivePaperTrader:
 
         # A market buy fills at the ask, not the last traded price. Sizing, the
         # stop and the target are all derived from the real fill premium.
+        # MODE_FULL depth gives the live ask; fall back to LTP + slippage when
+        # depth is unavailable (e.g. before the first depth tick arrives).
         quote = premium
         slip = self.cfg.slippage_points
-        premium = quote + slip
-        if slip:
-            self._dbg("%s slippage | quote Rs.%.2f + %.2f pts -> fill Rs.%.2f",
-                      index, quote, slip, premium)
+        entry_bid, entry_ask = self.last_option_depth.get(token, (None, None))
+        if entry_ask is not None:
+            premium = float(entry_ask)
+            self._dbg("%s MODE_FULL fill | ask Rs.%.2f -> fill Rs.%.2f",
+                      index, entry_ask, premium)
+        else:
+            premium = quote + slip
+            if slip:
+                self._dbg("%s slippage | quote Rs.%.2f + %.2f pts -> fill Rs.%.2f",
+                          index, quote, slip, premium)
 
         # Whipsaw gate: a `sl_pct` premium stop is only ~0.4 x premium wide in spot
         # points, so a cheap option parks the stop inside the bar's own range.
@@ -3717,7 +3723,7 @@ class LivePaperTrader:
             try:
                 if self.kws is not None:
                     self.kws.subscribe([token])
-                    self.kws.set_mode(self.kws.MODE_LTP, [token])
+                    self.kws.set_mode(self.kws.MODE_FULL, [token])
             except Exception as exc:
                 logging.error("[ENTRY] WebSocket subscribe failed for %s: %s", symbol, exc)
                 self._reset_position(index)
@@ -4095,7 +4101,11 @@ class LivePaperTrader:
                 # not tradable); the original position keeps running.
                 q2 = int(tr["q1_lots"] * self.cfg.scale_qty_ratio)
                 # The trigger is a mark price; the add fills at the ask.
-                fill = ltp + self.cfg.slippage_points
+                entry_bid, entry_ask = self.last_option_depth.get(token, (None, None))
+                if entry_ask is not None:
+                    fill = float(entry_ask)
+                else:
+                    fill = ltp + self.cfg.slippage_points
                 # The entry checks margin; the add must too, or a position could
                 # commit premium the account does not have. Skip the add, keep
                 # the original position running.
@@ -4341,11 +4351,17 @@ class LivePaperTrader:
         p0 = tr["entry_premium"]
 
         # Market sell fills at the bid, below the mark that triggered the exit.
+        # MODE_FULL depth gives the live bid; fall back to LTP - slippage when
+        # depth is unavailable.
         slip = self.cfg.slippage_points
         exit_quote = exit_premium
-        # The floor is unconditional: a fill can never be negative, and with
-        # slippage off a bogus 0.0 quote must not book a Rs.0 exit.
-        exit_premium = max(0.01, exit_quote - slip)
+        exit_bid, exit_ask = self.last_option_depth.get(token, (None, None))
+        if exit_bid is not None:
+            exit_premium = max(0.01, float(exit_bid))
+        else:
+            # The floor is unconditional: a fill can never be negative, and with
+            # slippage off a bogus 0.0 quote must not book a Rs.0 exit.
+            exit_premium = max(0.01, exit_quote - slip)
         slippage_cost = slip * 2 * total_lots * lot_size
 
         if not tr["scaled"]:
@@ -4870,7 +4886,7 @@ class LivePaperTrader:
             try:
                 if self.kws is not None:
                     self.kws.subscribe([token])
-                    self.kws.set_mode(self.kws.MODE_LTP, [token])
+                    self.kws.set_mode(self.kws.MODE_FULL, [token])
             except Exception as exc:
                 logging.error("[RESTORE] Could not re-subscribe %s: %s", symbol, exc)
 
@@ -6227,7 +6243,7 @@ class LivePaperTrader:
             tokens.extend(self.active_token_to_index.keys())
             logging.info("WebSocket connected; subscribing to %s.", tokens)
             ws.subscribe(tokens)
-            ws.set_mode(ws.MODE_LTP, tokens)
+            ws.set_mode(ws.MODE_FULL, tokens)
 
         def on_close(ws, code, reason):
             logging.warning("WebSocket closed (%s): %s", code, reason)

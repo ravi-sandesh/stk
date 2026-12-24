@@ -224,6 +224,7 @@ def test_full_trade():
     t = make_trader(log_csv=tmp)
     # This test pins the fixed scale lock; the ratchet has its own test.
     t.cfg.trail_giveback_pct = 0.0
+    t.cfg.slippage_points = 0.0   # deterministic fills for this logic test
     df = prime_trader(t)
     t._update_rule7 = lambda curr, index=None: None          # isolate from ADX
 
@@ -1776,6 +1777,7 @@ def test_slippage():
 
     # zero-slip default must reproduce the unslipped fills exactly
     t0 = make_trader()
+    t0.cfg.slippage_points = 0.0   # explicit: test the no-slippage path
     df0 = prime_trader(t0)
     t0._update_rule7 = lambda curr, index=None: None
     t0.candles["NIFTY"].prime(df0.iloc[:-1])
