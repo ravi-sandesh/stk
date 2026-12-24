@@ -1123,3 +1123,176 @@ P&L
   Net             : Rs.9,691.94
   Balance         : Rs.513,951.64
 
+==============================================================================
+TRADE 2026-12-23 11:15:00 -> 2026-12-23 11:36:05  [LOSS]  NIFTY
+==============================================================================
+Option bought   : NIFTY26DEC25350PE  (PE, strike 25350, expiry 2026-12-29)
+Signal          : SHORT on the 2026-12-23 11:00:00 candle (15m; closes 11:15 IST)
+Spot at signal  : Rs.25,355.00
+Premium         : quote Rs.129.65 + slippage Rs.0.10 = fill Rs.129.75
+Size            : 10 lot(s) x 65 = 650 qty (risk budget Rs.8,750)
+
+WHY THIS OPTION
+  - Close broke below the active mother-candle low Rs.25369.30
+  - Prior close was above that low (first break), EMA50 trend DOWN
+  - Strike 25350 = nearest ATM to spot Rs.25,355.00 (step 50)
+  - Expiry 2026-12-29 (6 day(s) out; min 3)
+  - Breakout body 0.71x the prior 8-bar average (min 0.60) -> PASS
+  - ATR(14) 48.85 index points; premium Rs.129.75 = 2.66x ATR (min 2.5)
+  - ADX(14) 26.7 (heavy-trend gate: above 35 -> PAPER, below -> LIVE)
+  - India VIX 13.32 (min 10.0)
+  - Mode LIVE
+
+LEVELS
+  Stop-loss       : Rs.116.78  (-10.0% from entry)
+  Target          : Rs.168.68  (+30.0% from entry)
+  Scale trigger   : Rs.155.70  (+20.0% from entry)  [ARMED]
+
+WHAT HAPPENED
+  High water      : Rs.136.45  (+5.2%)
+  Low water       : Rs.115.80  (-10.8%)
+  Target met      : NO
+  Scale level hit : NO
+
+WHY IT WAS SOLD
+  stop-loss hit at Rs.116.78
+  Gap through the stop: the first tick at or below Rs.116.78 was Rs.115.70.
+  Exit fill       : Rs.115.70  (-10.8% vs entry)
+
+P&L
+  Gross           : Rs.-9,132.50
+  Fees            : Rs.229.61
+  Slippage        : Rs.130.00  (entry+exit, already inside gross)
+  Net             : Rs.-9,362.11
+  Balance         : Rs.504,589.52
+
+==============================================================================
+TRADE 2026-12-23 12:45:00 -> 2026-12-23 13:27:27  [LOSS]  NIFTY
+==============================================================================
+Option bought   : NIFTY26DEC25450CE  (CE, strike 25450, expiry 2026-12-29)
+Signal          : LONG on the 2026-12-23 12:30:00 candle (15m; closes 12:45 IST)
+Spot at signal  : Rs.25,443.45
+Premium         : quote Rs.157.00 + slippage Rs.0.10 = fill Rs.157.10
+Size            : 8 lot(s) x 65 = 520 qty (risk budget Rs.8,750)
+
+WHY THIS OPTION
+  - Close broke above the active mother-candle high Rs.25420.00
+  - Prior close was below that high (first break), EMA50 trend UP
+  - Strike 25450 = nearest ATM to spot Rs.25,443.45 (step 50)
+  - Expiry 2026-12-29 (6 day(s) out; min 3)
+  - Breakout body 0.86x the prior 8-bar average (min 0.60) -> PASS
+  - ATR(14) 47.81 index points; premium Rs.157.10 = 3.29x ATR (min 2.5)
+  - ADX(14) 21.6 (heavy-trend gate: above 35 -> PAPER, below -> LIVE)
+  - India VIX 13.14 (min 10.0)
+  - Mode LIVE
+
+LEVELS
+  Stop-loss       : Rs.141.39  (-10.0% from entry)
+  Target          : Rs.204.23  (+30.0% from entry)
+  Scale trigger   : Rs.188.52  (+20.0% from entry)  [ARMED]
+
+WHAT HAPPENED
+  High water      : Rs.171.90  (+9.4%)
+  Low water       : Rs.141.30  (-10.1%)
+  Target met      : NO
+  Scale level hit : NO
+
+WHY IT WAS SOLD
+  stop-loss hit at Rs.141.39
+  Gap through the stop: the first tick at or below Rs.141.39 was Rs.141.20.
+  Exit fill       : Rs.141.20  (-10.1% vs entry)
+
+P&L
+  Gross           : Rs.-8,268.00
+  Fees            : Rs.225.00
+  Slippage        : Rs.104.00  (entry+exit, already inside gross)
+  Net             : Rs.-8,493.00
+  Balance         : Rs.496,096.52
+
+==============================================================================
+TRADE 2026-12-24 10:00:00 -> 2026-12-24 10:20:33  [SCALED_WIN]  NIFTY
+==============================================================================
+Option bought   : NIFTY26DEC25400PE  (PE, strike 25400, expiry 2026-12-29)
+Signal          : SHORT on the 2026-12-24 09:45:00 candle (15m; closes 10:00 IST)
+Spot at signal  : Rs.25,390.05
+Premium         : quote Rs.118.55 + slippage Rs.0.10 = fill Rs.118.65
+Size            : 16 lot(s) x 65 = 1040 qty (risk budget Rs.8,750)
+
+WHY THIS OPTION
+  - Close broke below the active mother-candle low Rs.25412.65
+  - Prior close was above that low (first break), EMA50 trend DOWN
+  - Strike 25400 = nearest ATM to spot Rs.25,390.05 (step 50)
+  - Expiry 2026-12-29 (5 day(s) out; min 3)
+  - Breakout body 0.70x the prior 8-bar average (min 0.60) -> PASS
+  - ATR(14) 45.78 index points; premium Rs.118.65 = 2.59x ATR (min 2.5)
+  - ADX(14) 15.3 (heavy-trend gate: above 35 -> PAPER, below -> LIVE)
+  - India VIX 13.14 (min 10.0)
+  - Mode LIVE
+
+LEVELS
+  Stop-loss       : Rs.106.78  (-10.0% from entry)
+  Stop at exit    : Rs.143.71  (+21.1% from entry)  [moved after scaling]
+  Target          : Rs.154.25  (+30.0% from entry)
+  Scale trigger   : Rs.142.38  (+20.0% from entry)  [ARMED]
+
+WHAT HAPPENED
+  High water      : Rs.154.45  (+30.2%)
+  Low water       : Rs.114.75  (-3.3%)
+  Target met      : YES at 2026-12-24 10:20:33
+  Scale level hit : YES at 2026-12-24 10:16:13
+  Scaled in       : +5 lot(s) at Rs.143.00; stop moved to Rs.143.71
+
+WHY IT WAS SOLD
+  target met at Rs.154.25 after scaling
+  Exit fill       : Rs.154.35  (+30.1% vs entry)
+
+P&L
+  Gross           : Rs.29,214.25
+  Fees            : Rs.438.22
+  Slippage        : Rs.208.00  (entry+exit, already inside gross)
+  Net             : Rs.28,776.03
+  Balance         : Rs.524,872.55
+
+==============================================================================
+TRADE 2026-12-24 12:15:00 -> 2026-12-24 12:22:48  [LOSS]  BANKNIFTY
+==============================================================================
+Option bought   : BANKNIFTY26DEC63000CE  (CE, strike 63000, expiry 2026-12-29)
+Signal          : LONG on the 2026-12-24 12:00:00 candle (15m; closes 12:15 IST)
+Spot at signal  : Rs.63,033.05
+Premium         : quote Rs.414.05 + slippage Rs.0.10 = fill Rs.414.15
+Size            : 7 lot(s) x 30 = 210 qty (risk budget Rs.9,100)
+
+WHY THIS OPTION
+  - Close broke above the active mother-candle high Rs.63000.40
+  - Prior close was below that high (first break), EMA50 trend UP
+  - Strike 63000 = nearest ATM to spot Rs.63,033.05 (step 100)
+  - Expiry 2026-12-29 (5 day(s) out; min 3)
+  - Breakout body 1.34x the prior 8-bar average (min 0.60) -> PASS
+  - ATR(14) 147.77 index points; premium Rs.414.15 = 2.80x ATR (min 2.5)
+  - ADX(14) 17.5 (heavy-trend gate: above 35 -> PAPER, below -> LIVE)
+  - India VIX 13.18 (min 10.0)
+  - Mode LIVE
+
+LEVELS
+  Stop-loss       : Rs.372.74  (-10.0% from entry)
+  Target          : Rs.538.40  (+30.0% from entry)
+  Scale trigger   : Rs.496.98  (+20.0% from entry)  [ARMED]
+
+WHAT HAPPENED
+  High water      : Rs.419.90  (+1.4%)
+  Low water       : Rs.372.30  (-10.1%)
+  Target met      : NO
+  Scale level hit : NO
+
+WHY IT WAS SOLD
+  stop-loss hit at Rs.372.74
+  Gap through the stop: the first tick at or below Rs.372.74 was Rs.372.20.
+  Exit fill       : Rs.372.20  (-10.1% vs entry)
+
+P&L
+  Gross           : Rs.-8,809.50
+  Fees            : Rs.236.48
+  Slippage        : Rs.42.00  (entry+exit, already inside gross)
+  Net             : Rs.-9,045.98
+  Balance         : Rs.515,826.57
+
