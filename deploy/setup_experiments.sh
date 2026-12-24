@@ -131,7 +131,7 @@ case "$MODE" in
     on)
         write_unit expC "$BASE/live_paper_trade_log_expC.csv" "$BASE/live_paper_trader_expC.log" 0.6 0.10 0.30 "--soft-observability"
         write_unit expD "$BASE/live_paper_trade_log_expD.csv" "$BASE/live_paper_trader_expD.log" 1.0 0.08 0.30 "--adx-heavy 45 --shadow-tracking --global-index-trend --constituent-impact --soft-observability --volume-confirm-mult 1.0 --volume-lookback 20 --mc-reentry-exit --mc-confirm-samples 2 --stagnation-stop --stagnation-minutes 45 --stagnation-mult-r 1.0"
-        write_unit expE "$BASE/live_paper_trade_log_expE.csv" "$BASE/live_paper_trader_expE.log" 1.0 0.08 0.30 "--adx-heavy 45 --shadow-tracking --global-index-trend --constituent-impact --constituent-breakout-monitor --volume-confirm-mult 1.0 --volume-lookback 20 --mc-reentry-exit --mc-confirm-samples 2 --stagnation-stop --stagnation-minutes 45 --stagnation-mult-r 1.0 --late-entry-ab-test" "$BOT_E"
+        write_unit expE "$BASE/live_paper_trade_log_expE.csv" "$BASE/live_paper_trader_expE.log" 1.0 0.08 0.30 "--adx-heavy 45 --shadow-tracking --global-index-trend --constituent-impact --constituent-breakout-monitor --volume-confirm-mult 1.0 --volume-lookback 20 --mc-reentry-exit --mc-confirm-samples 2 --stagnation-stop --stagnation-minutes 45 --stagnation-mult-r 1.0 --late-entry-ab-test --stop-mode spot_atr --stop-atr-mult 1.0 --entry-confirmation none" "$BOT_E"
         write_timer expE 09:01:00
         # expC starts 60s after expE and expD 60s after expC: Kite's
         # historical_data limit is 3 req/s PER API KEY, and all bots fetch
