@@ -3640,6 +3640,12 @@ class LivePaperTrader:
             if slip:
                 self._dbg("%s slippage | quote Rs.%.2f + %.2f pts -> fill Rs.%.2f",
                           index, quote, slip, premium)
+        # Bid-ask spread at entry (MODE_FULL depth). Logged on the signal row
+        # so spread can be analysed as a transaction-cost factor trade by trade.
+        if entry_bid is not None and entry_ask is not None:
+            sig_base["spread_entry"] = float(entry_ask) - float(entry_bid)
+        else:
+            sig_base["spread_entry"] = None
 
         # Whipsaw gate: a `sl_pct` premium stop is only ~0.4 x premium wide in spot
         # points, so a cheap option parks the stop inside the bar's own range.
@@ -5462,6 +5468,19 @@ class LivePaperTrader:
                 break_atr = (float(spot) - float(mc_high)) / float(atr)
             elif signal == "SHORT" and mc_low is not None:
                 break_atr = (float(mc_low) - float(spot)) / float(atr)
+        # Retest at signal time: spot is back at (near) the breakout level.
+        # Useful to distinguish retest entries from first-close breakouts.
+        entry_retest = None
+        lvl = self._breakout_level.get(index)
+        bside = self._breakout_side.get(index)
+        if lvl is not None and bside == signal and spot is not None:
+            buf = max(1.0, float(spot) * 0.001)
+            if bside == "LONG" and float(spot) <= float(lvl) + buf:
+                entry_retest = True
+            elif bside == "SHORT" and float(spot) >= float(lvl) - buf:
+                entry_retest = True
+            else:
+                entry_retest = False
         premium_atr = None
         if (premium is not None and atr is not None
                 and np.isfinite(float(atr)) and float(atr) > 0):
@@ -5490,6 +5509,7 @@ class LivePaperTrader:
             "expiry": meta.get("expiry"),
             "dte": meta.get("dte"),
             "break_atr": break_atr,
+            "entry_retest": entry_retest,
             "premium": premium,
             "premium_atr": premium_atr,
             "vix": self.india_vix,
@@ -5508,6 +5528,7 @@ class LivePaperTrader:
             "time_bucket": f"{hour:02d}:{'30' if minute >= 30 else '00'}",
             "event_day": self.cfg.event_day,
             "event_label": self.cfg.event_label,
+            "spread_entry": None,
         }
         try:
             row.update(self._filter_eval(index, signal))
