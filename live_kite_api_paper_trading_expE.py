@@ -448,6 +448,22 @@ class StrategyConfig:
 
     sl_pct: float = 0.08                   # stop, as a fraction of premium (expD/expE)
     target_pct: float = 0.30               # target, as a fraction of premium (expD/expE)
+    # Stop mode: "premium_pct" = sl_pct of entry premium (existing behavior),
+    # "spot_atr" = stop at spot ± (ATR * stop_atr_mult), converted to premium
+    # points using ~0.5 delta (one 15m ATR is typically wider than an 8% premium
+    # stop, so fewer lots are sized to keep rupee risk constant),
+    # "spot_mc" = stop at mother-candle high/low (with optional buffer), converted
+    # to premium points. 8% premium stops sit inside the bar's own noise; a
+    # volatility/structure stop invalidates the breakout thesis instead.
+    stop_mode: str = "spot_atr"
+    stop_atr_mult: float = 1.0        # ATR multiplier for spot_atr mode
+    stop_mc_buffer_pct: float = 0.0   # buffer beyond MC level as % of spot (spot_mc)
+    # Entry confirmation: "none" = enter on first close beyond level (existing),
+    # "second_close" = require a second consecutive close beyond the level,
+    # "retest" = wait for price to retest the breakout level before entering.
+    # 27 of 28 LOSS trades never reached +10%, so most entries were bad from the
+    # first tick: confirming the breakout avoids entering on wicks/rejections.
+    entry_confirmation: str = "none"
     scale_trigger_pct: float = 0.20        # scale at +20%
     min_premium_for_scale: float = 75.0
     # Fraction of the entry size added on the scale-in, FLOORED to whole lots
@@ -1337,6 +1353,18 @@ class LivePaperTrader:
         # MODE_FULL depth tick payload; falls back to LTP + slippage when depth
         # is unavailable (e.g. before the first depth tick arrives).
         self.last_option_depth: dict[int, tuple] = {}
+
+        # Entry confirmation state (log-only until confirmed): tracks the
+        # breakout level detected on the most recent signal candle per index,
+        # so "second_close" / "retest" entry filters can gate on it.
+        self._breakout_level: dict[str, Optional[float]] = {
+            i: None for i in self.indices}
+        self._breakout_side: dict[str, Optional[str]] = {
+            i: None for i in self.indices}
+        self._breakout_close_count: dict[str, int] = {
+            i: 0 for i in self.indices}
+        self._breakout_retest_seen: dict[str, bool] = {
+            i: False for i in self.indices}
 
         # The trade CSV is the durable ledger: a restart must not reset capital
         # or hand back a fresh rule-1 daily budget.
@@ -2836,6 +2864,22 @@ class LivePaperTrader:
                 self.last_spot_tick[index] = ts
                 if price is not None and np.isfinite(price):
                     self.last_spot_price[index] = float(price)
+                    # Retest tracking for entry confirmation: after a breakout
+                    # beyond the MC level, flag when spot comes back to (near)
+                    # the breakout level so "retest" entry filter can gate on it.
+                    lvl = self._breakout_level[index]
+                    side = self._breakout_side[index]
+                    if lvl is not None and side is not None and not self._breakout_retest_seen[index]:
+                        spot = float(price)
+                        buf = max(1.0, spot * self.cfg.stop_mc_buffer_pct / 100.0)
+                        if side == "LONG" and spot <= lvl + buf:
+                            self._breakout_retest_seen[index] = True
+                            self._dbg("%s retest seen at Rs.%.2f vs breakout Rs.%.2f",
+                                      index, spot, lvl)
+                        elif side == "SHORT" and spot >= lvl - buf:
+                            self._breakout_retest_seen[index] = True
+                            self._dbg("%s retest seen at Rs.%.2f vs breakout Rs.%.2f",
+                                      index, spot, lvl)
                 closed = self.candles[index].add_tick(ts, price)
             if closed is not None:
                 self._on_candle_close(closed, index)
@@ -2998,6 +3042,42 @@ class LivePaperTrader:
             self.index_atr[index] = (float(atr_val)
                                      if atr_val is not None and pd.notna(atr_val) else None)
             self._update_rule7(curr, index)
+
+            # --- Entry-confirmation state tracking (log-only until confirmed) ---
+            # Track consecutive closes beyond the mother-candle level and retest
+            # events so "second_close" / "retest" entry filters can gate on them.
+            mc_h = curr.get("active_mc_high")
+            mc_l = curr.get("active_mc_low")
+            close = float(curr["close"])
+            if pd.notna(mc_h) and close > mc_h:
+                self._breakout_close_count[index] += 1
+                if self._breakout_side[index] != "LONG":
+                    self._breakout_level[index] = mc_h
+                    self._breakout_side[index] = "LONG"
+                    self._breakout_close_count[index] = 1
+                    self._breakout_retest_seen[index] = False
+            elif pd.notna(mc_l) and close < mc_l:
+                self._breakout_close_count[index] += 1
+                if self._breakout_side[index] != "SHORT":
+                    self._breakout_level[index] = mc_l
+                    self._breakout_side[index] = "SHORT"
+                    self._breakout_close_count[index] = 1
+                    self._breakout_retest_seen[index] = False
+            else:
+                # Close is back inside (or between) the MC levels: reset unless
+                # we're still beyond the same side's level from a prior bar.
+                if self._breakout_side[index] == "LONG" and pd.notna(mc_h) \
+                        and close <= mc_h:
+                    self._breakout_close_count[index] = 0
+                    self._breakout_side[index] = None
+                    self._breakout_level[index] = None
+                    self._breakout_retest_seen[index] = False
+                elif self._breakout_side[index] == "SHORT" and pd.notna(mc_l) \
+                        and close >= mc_l:
+                    self._breakout_close_count[index] = 0
+                    self._breakout_side[index] = None
+                    self._breakout_level[index] = None
+                    self._breakout_retest_seen[index] = False
 
             candle_start = df.index[-1].to_pydatetime()
             # Gap at the open: the first bar of the day's open vs the prior
@@ -3203,6 +3283,34 @@ class LivePaperTrader:
                                                 skip_reason=primary,
                                                 **sig_base)
                         return
+
+            # --- Entry confirmation: second_close / retest ---
+            # 27 of 28 LOSS trades never reached +10%, so most entries were bad
+            # from the first tick. Waiting for confirmation (a second close
+            # beyond the level, or a retest of it) avoids entering on wicks.
+            confirm = (self.cfg.entry_confirmation or "none").lower()
+            if confirm == "second_close":
+                if self._breakout_close_count[index] < 2:
+                    logging.info(
+                        "[SKIP] %s %s %s signal at %s ignored: waiting for "
+                        "second close beyond level (close #%d).",
+                        index, signal, opt_type, close_time,
+                        self._breakout_close_count[index])
+                    self._append_signal_row(
+                        "SKIPPED", skip_reason="entry_confirm_second_close",
+                        **sig_base)
+                    return
+            elif confirm == "retest":
+                if not self._breakout_retest_seen[index]:
+                    logging.info(
+                        "[SKIP] %s %s %s signal at %s ignored: waiting for "
+                        "retest of breakout level Rs.%.2f.",
+                        index, signal, opt_type, close_time,
+                        self._breakout_level[index] or 0.0)
+                    self._append_signal_row(
+                        "SKIPPED", skip_reason="entry_confirm_retest",
+                        **sig_base)
+                    return
 
             # Decide under the lock, but run the (blocking) entry OUTSIDE it:
             # _enter does a REST LTP fetch (up to quote_retries with sleeps) and
@@ -3569,12 +3677,44 @@ class LivePaperTrader:
                                         **sig_base)
                 return
 
-        r_points = premium * self.cfg.sl_pct
+        # Stop width: premium_pct = sl_pct of premium (existing), spot_atr =
+        # ATR * stop_atr_mult converted to premium points at ~0.5 delta, spot_mc
+        # = distance from spot to the mother-candle level (with optional buffer)
+        # converted to premium points. A volatility/structure stop is wider than
+        # an 8% premium stop, so fewer lots are sized to keep rupee risk constant.
+        stop_mode = self.cfg.stop_mode
+        atr_val = atr
+        if stop_mode == "premium_pct":
+            r_points = premium * self.cfg.sl_pct
+        elif stop_mode == "spot_atr":
+            if atr_val is not None and np.isfinite(float(atr_val)) and float(atr_val) > 0:
+                # Convert spot ATR width to premium points at ~0.5 delta:
+                # a 1-point spot move ≈ 0.5-point option premium move (ATM delta).
+                r_points = float(atr_val) * self.cfg.stop_atr_mult * 0.5
+            else:
+                r_points = premium * self.cfg.sl_pct
+        elif stop_mode == "spot_mc":
+            mc_h, mc_l = ev.get("mc_high"), ev.get("mc_low")
+            if signal == "LONG" and mc_h is not None:
+                stop_spot = mc_h * (1.0 + self.cfg.stop_mc_buffer_pct / 100.0)
+                r_points = max(0.0, (spot_price - stop_spot)) * 0.5
+            elif signal == "SHORT" and mc_l is not None:
+                stop_spot = mc_l * (1.0 - self.cfg.stop_mc_buffer_pct / 100.0)
+                r_points = max(0.0, (stop_spot - spot_price)) * 0.5
+            else:
+                r_points = premium * self.cfg.sl_pct
+        else:
+            r_points = premium * self.cfg.sl_pct
+        # Guard: a zero/negative stop width would blow up lot sizing. Fall back
+        # to the premium_pct stop if the volatility/structure stop computes to
+        # zero (e.g. spot already inside the buffered MC level).
+        if r_points is None or not np.isfinite(r_points) or r_points <= 0:
+            r_points = premium * self.cfg.sl_pct
         risk_cap = risk_for_index(index, self.cfg)
         q1_lots = int(risk_cap // (r_points * lot_size))
-        self._dbg("%s sizing | %s premium Rs.%.2f lot_size %d | SL %.0f%% = Rs.%.0f/lot | "
+        self._dbg("%s sizing | %s premium Rs.%.2f lot_size %d | stop_mode=%s stop %.0f pts = Rs.%.0f/lot | "
                   "risk cap Rs.%.0f -> %d lot(s)", index, symbol, premium, lot_size,
-                  self.cfg.sl_pct * 100, r_points * lot_size,
+                  stop_mode, r_points, r_points * lot_size,
                   risk_cap, q1_lots)
         if q1_lots < 1:
             logging.info("[ENTRY] Skip %s %s: premium Rs.%.2f -> risk/lot Rs.%.0f exceeds cap.",
@@ -3663,7 +3803,7 @@ class LivePaperTrader:
                 "can_scale": premium >= self.cfg.min_premium_for_scale,
                 "scale_trigger": premium * (1.0 + self.cfg.scale_trigger_pct),
                 "target": premium * (1.0 + self.cfg.target_pct),
-                "current_sl": premium * (1.0 - self.cfg.sl_pct),
+                "current_sl": premium - r_points if signal == "LONG" else premium + r_points,
                 "is_paper": is_paper,
                 "mode": self.execution_mode[index],
                 "vix": self.india_vix,
@@ -3675,7 +3815,7 @@ class LivePaperTrader:
                 "quote_premium": quote,
                 "slippage_entry": slip,
                 "evidence": evidence or {},
-                "stop_loss": premium * (1.0 - self.cfg.sl_pct),
+                "stop_loss": premium - r_points if signal == "LONG" else premium + r_points,
                 "target_price": premium * (1.0 + self.cfg.target_pct),
                 "scale_trigger_price": premium * (1.0 + self.cfg.scale_trigger_pct),
                 "target_hit": False,
@@ -6742,6 +6882,13 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on", "y")
 
 
+def _env_str(name: str, default: str) -> str:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Live Kite paper trader - Experiment E (expD clone)")
     parser.add_argument("--login", action="store_true",
@@ -6844,6 +6991,19 @@ def main() -> int:
     parser.add_argument("--target-pct", type=float, default=None,
                         help="target as a fraction of the entry premium "
                              "(default: KITE_TARGET_PCT or 0.30 = +30%%; expD/expE)")
+    parser.add_argument("--stop-mode", type=str, default=None,
+                        help="stop mode: premium_pct (sl_pct of premium), "
+                             "spot_atr (ATR*stop_atr_mult at ~0.5 delta), "
+                             "spot_mc (mother-candle level) "
+                             "(default: KITE_STOP_MODE or spot_atr)")
+    parser.add_argument("--stop-atr-mult", type=float, default=None,
+                        help="ATR multiplier for stop_mode=spot_atr "
+                             "(default: KITE_STOP_ATR_MULT or 1.0)")
+    parser.add_argument("--entry-confirmation", type=str, default=None,
+                        help="entry confirmation: none (enter on first close), "
+                             "second_close (require 2nd consecutive close beyond "
+                             "level), retest (wait for retest of breakout level) "
+                             "(default: KITE_ENTRY_CONFIRMATION or none)")
     parser.add_argument("--min-premium-atr", type=float, default=None,
                         help="skip entries whose ATM premium is below this multiple of "
                              "the index ATR(14) (default: KITE_MIN_PREMIUM_ATR or 2.5; "
@@ -7025,6 +7185,12 @@ def main() -> int:
               else _env_float("KITE_SL_PCT", 0.08))
     target_pct = (args.target_pct if args.target_pct is not None
                   else _env_float("KITE_TARGET_PCT", 0.30))
+    stop_mode = (args.stop_mode if args.stop_mode is not None
+                 else _env_str("KITE_STOP_MODE", "spot_atr"))
+    stop_atr_mult = (args.stop_atr_mult if args.stop_atr_mult is not None
+                     else _env_float("KITE_STOP_ATR_MULT", 1.0))
+    entry_confirmation = (args.entry_confirmation if args.entry_confirmation is not None
+                          else _env_str("KITE_ENTRY_CONFIRMATION", "none"))
     min_premium_atr = (args.min_premium_atr if args.min_premium_atr is not None
                        else _env_float("KITE_MIN_PREMIUM_ATR", 2.5))
     scale_lock = (args.scale_lock_pct if args.scale_lock_pct is not None
@@ -7114,6 +7280,12 @@ def main() -> int:
         parser.error("--slippage cannot be negative")
     if not 0 < sl_pct < 1:
         parser.error("--sl-pct must be between 0 and 1")
+    if stop_mode not in ("premium_pct", "spot_atr", "spot_mc"):
+        parser.error("--stop-mode must be premium_pct, spot_atr, or spot_mc")
+    if stop_atr_mult <= 0:
+        parser.error("--stop-atr-mult must be greater than zero")
+    if entry_confirmation not in ("none", "second_close", "retest"):
+        parser.error("--entry-confirmation must be none, second_close, or retest")
     if target_pct <= 0:
         parser.error("--target-pct must be greater than zero")
     if min_premium_atr < 0:
@@ -7161,6 +7333,10 @@ def main() -> int:
                          slippage_points=slippage,
                          sl_pct=sl_pct,
                          target_pct=target_pct,
+                         stop_mode=stop_mode,
+                         stop_atr_mult=stop_atr_mult,
+                         stop_mc_buffer_pct=stop_mc_buffer_pct,
+                         entry_confirmation=entry_confirmation,
                          min_premium_atr_mult=min_premium_atr,
                          min_days_to_expiry=min_dte,
                          min_breakout_body_mult=body_min,
@@ -7241,6 +7417,9 @@ def main() -> int:
                 if cfg.scale_lock_pct else "combined breakeven")
     dte_txt = (f"nearest expiry with >= {cfg.min_days_to_expiry} days left"
                if cfg.min_days_to_expiry else "nearest expiry")
+    stop_txt = (f"mode={cfg.stop_mode} mult={cfg.stop_atr_mult:.1f}x"
+                if cfg.stop_mode != "premium_pct"
+                else f"-{cfg.sl_pct * 100:.0f}% of premium")
     body_txt = (f"body >= {cfg.min_breakout_body_mult:.2f}x avg8"
                 if cfg.min_breakout_body_mult else "body off")
     adx_txt = (f"ADX > {cfg.adx_heavy:.0f} -> PAPER, LIVE below "
@@ -7271,11 +7450,11 @@ def main() -> int:
         active_indices.append("SENSEX")
     logging.info("Indices: %s", ", ".join(active_indices))
     logging.info("Entry rules: risk %s (%.2f%% of capital) | premium gate %s | "
-                 "%s | %s | %s | %s | %s | scale lock %s | expiry %s | stop -%.0f%% / target +%.0f%%",
+                 "%s | %s | %s | %s | %s | scale lock %s | expiry %s | stop %s / target +%.0f%%",
                  risk_txt,
                  cfg.max_risk_per_trade / cfg.initial_capital * 100,
                  gate_txt, body_txt, adx_txt, late_txt, shadow_txt, lock_txt, dte_txt,
-                 cfg.sl_pct * 100, cfg.target_pct * 100)
+                 stop_txt, cfg.target_pct * 100)
 
     if cfg.late_entry_ab_test:
         # Explicit, reviewable schedule: deterministic per-day arm for the
