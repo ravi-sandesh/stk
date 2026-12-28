@@ -4634,10 +4634,17 @@ class LivePaperTrader:
                     for key, val in row.items():
                         if key not in existing.columns:
                             existing[key] = np.nan
-                        # A column first written as empty is read back as
-                        # float64; assigning a later string (session_end, an
-                        # event label) would raise. Widen it to object first.
-                        if isinstance(val, str) and existing[key].dtype != object:
+                        # A column first written as empty (or newly added in
+                        # this write) is float64; assigning a string or bool
+                        # (e.g. session_end, soft basis_alert) would raise
+                        # "Invalid value ... for dtype 'float64'". Widen to
+                        # object first. Also widen bool columns before None.
+                        needs_object = (
+                            (isinstance(val, (str, bool))
+                             and existing[key].dtype != object)
+                            or (val is None
+                                and str(existing[key].dtype) == "bool"))
+                        if needs_object:
                             existing[key] = existing[key].astype(object)
                         existing.at[idx, key] = val
                     existing.to_csv(path, index=False, encoding="utf-8")

@@ -478,69 +478,74 @@ def test_expE_soft_signal_fields_integration():
 
 
 def test_daily_row_upsert_bool_soft_fields():
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "live_kite_api_paper_trading_expE.py")
-    spec = importlib.util.spec_from_file_location("expE_daily_test_mod", path)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["expE_daily_test_mod"] = mod
-    spec.loader.exec_module(mod)
+    for label, fname in [
+        ("expE", "live_kite_api_paper_trading_expE.py"),
+        ("base", "live_kite_api_paper_trading.py"),
+    ]:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), fname)
+        modname = f"{label}_daily_test_mod"
+        spec = importlib.util.spec_from_file_location(modname, path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[modname] = mod
+        spec.loader.exec_module(mod)
 
-    class _Dummy:
-        pass
+        class _Dummy:
+            pass
 
-    d = _Dummy()
-    d.cfg = mod.StrategyConfig(soft_observability=True)
-    d.tag = "expE"
-    d.indices = ["NIFTY"]
-    tmpdir = tempfile.mkdtemp(prefix="expE_daily_")
-    d._daily_csv_path = str(Path(tmpdir) / "expE_daily.csv")
-    d._signals_csv_path = str(Path(tmpdir) / "expE_signals.csv")
-    d._day_stats = lambda day: (0, 0.0)
-    d.trades_today = 0
-    d.day_realized_pnl = 0.0
-    d._day_session_start = datetime(2026, 12, 23, 9, 15)
-    d._day_session_end = None
-    d._day_reconnects = 0
-    d._force_reconnects_today = 0
-    d._day_rest_fallbacks = 0
-    d._day_reprimes = 0
-    d._day_warmup_misses = 0
-    d._warmup_ok = {"NIFTY": True}
-    d._day_missed_candles = 0
-    d._day_drift_bars = 0
-    d._day_drift_dhigh = 0.0
-    d._day_drift_dlow = 0.0
-    d._day_reconcile_bars = 0
-    d._day_reconcile_misses = 0
-    d._day_max_dd = 0.0
-    d._day_max_dd_pct = 0.0
-    d.capital = 500000.0
-    d.trading_halted_today = False
-    d.halt_reason = ""
-    d._day_open_gap = {"NIFTY": None}
-    d._global_index_daily_row = lambda: {}
-    soft_rows = [{}]
-    d._soft_daily_row = lambda: soft_rows[0]
-    import threading
-    d._csv_lock = threading.Lock()
-    d._write_daily_row = mod.LivePaperTrader.__dict__["_write_daily_row"].__get__(
-        d, mod.LivePaperTrader)
+        d = _Dummy()
+        d.cfg = mod.StrategyConfig(soft_observability=True)
+        d.tag = label
+        d.indices = ["NIFTY"]
+        tmpdir = tempfile.mkdtemp(prefix=f"{label}_daily_")
+        d._daily_csv_path = str(Path(tmpdir) / f"{label}_daily.csv")
+        d._signals_csv_path = str(Path(tmpdir) / f"{label}_signals.csv")
+        d._day_stats = lambda day: (0, 0.0)
+        d.trades_today = 0
+        d.day_realized_pnl = 0.0
+        d._day_session_start = datetime(2026, 12, 23, 9, 15)
+        d._day_session_end = None
+        d._day_reconnects = 0
+        d._force_reconnects_today = 0
+        d._day_rest_fallbacks = 0
+        d._day_reprimes = 0
+        d._day_warmup_misses = 0
+        d._warmup_ok = {"NIFTY": True}
+        d._day_missed_candles = 0
+        d._day_drift_bars = 0
+        d._day_drift_dhigh = 0.0
+        d._day_drift_dlow = 0.0
+        d._day_reconcile_bars = 0
+        d._day_reconcile_misses = 0
+        d._day_max_dd = 0.0
+        d._day_max_dd_pct = 0.0
+        d.capital = 500000.0
+        d.trading_halted_today = False
+        d.halt_reason = ""
+        d._day_open_gap = {"NIFTY": None}
+        d._global_index_daily_row = lambda: {}
+        soft_rows = [{}]
+        d._soft_daily_row = lambda: soft_rows[0]
+        import threading
+        d._csv_lock = threading.Lock()
+        d._write_daily_row = (
+            mod.LivePaperTrader.__dict__["_write_daily_row"].__get__(
+                d, mod.LivePaperTrader))
 
-    # First write has no soft columns; second adds bool columns (the schema
-    # migration path that failed with "Invalid value 'False' for float64").
-    d._write_daily_row("2026-12-23")
-    soft_rows[0] = {
-        "soft_nifty_basis_alert": False,
-        "soft_nifty_hedged_basket_makes_sense": True,
-        "soft_nifty_option_move_major": False,
-    }
-    d._write_daily_row("2026-12-23")
-    df = pd.read_csv(d._daily_csv_path)
-    check("daily upsert widens new bool soft columns",
-          len(df) == 1
-          and bool(df.iloc[0]["soft_nifty_hedged_basket_makes_sense"]) is True
-          and bool(df.iloc[0]["soft_nifty_basis_alert"]) is False,
-          str(df[[c for c in df.columns if "soft_" in c]].to_dict("records")))
+        # First write has no soft columns; second adds bool columns (the schema
+        # migration path that failed with "Invalid value 'False' for float64").
+        d._write_daily_row("2026-12-23")
+        soft_rows[0] = {
+            "soft_nifty_basis_alert": False,
+            "soft_nifty_hedged_basket_makes_sense": True,
+            "soft_nifty_option_move_major": False,
+        }
+        d._write_daily_row("2026-12-23")
+        df = pd.read_csv(d._daily_csv_path)
+        check(f"daily upsert widens new bool soft columns ({label})",
+              len(df) == 1
+              and bool(df.iloc[0]["soft_nifty_hedged_basket_makes_sense"]) is True
+              and bool(df.iloc[0]["soft_nifty_basis_alert"]) is False,
+              str(df[[c for c in df.columns if "soft_" in c]].to_dict("records")))
 
 
 def test_reviewed_soft_signal_helpers():
