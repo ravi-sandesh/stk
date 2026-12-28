@@ -535,6 +535,7 @@ def score_soft_signals_daily(target_date: date) -> dict:
     A bearish soft signal on a LONG trade that ends DOWN or FLAT = correct.
     A bullish soft signal on a LONG trade that ends UP = correct.
     Neutral reads are not counted. Score = correct - incorrect.
+    All entries tagged type="soft".
     """
     scoring = {}
     signal_cols = [
@@ -575,24 +576,26 @@ def score_soft_signals_daily(target_date: date) -> dict:
         for col in signal_cols:
             if col not in merged.columns:
                 continue
-            if col not in scoring:
-                scoring[col] = {"calls": 0, "correct": 0, "incorrect": 0, "neutral": 0}
+            key = f"soft:{col}"
+            if key not in scoring:
+                scoring[key] = {"type": "soft", "signal": col, "calls": 0,
+                                "correct": 0, "incorrect": 0, "neutral": 0}
 
             for _, row in merged.iterrows():
                 bearish = _signal_is_bearish(row, col)
                 if bearish is None:
-                    scoring[col]["neutral"] += 1
+                    scoring[key]["neutral"] += 1
                     continue
-                scoring[col]["calls"] += 1
+                scoring[key]["calls"] += 1
                 direction = row["_direction"]
                 if direction == "DOWN":
-                    scoring[col]["correct" if bearish else "incorrect"] += 1
+                    scoring[key]["correct" if bearish else "incorrect"] += 1
                 elif direction == "FLAT":
-                    scoring[col]["correct" if bearish else "incorrect"] += 1
+                    scoring[key]["correct" if bearish else "incorrect"] += 1
                 elif direction == "UP":
-                    scoring[col]["incorrect" if bearish else "correct"] += 1
+                    scoring[key]["incorrect" if bearish else "correct"] += 1
 
-    for col, v in scoring.items():
+    for key, v in scoring.items():
         total = v["correct"] + v["incorrect"]
         v["accuracy"] = (v["correct"] / total * 100) if total else None
         v["score"] = v["correct"] - v["incorrect"]
@@ -600,22 +603,86 @@ def score_soft_signals_daily(target_date: date) -> dict:
     return scoring
 
 
-def _print_soft_signal_scoring(scoring: dict, line) -> None:
+def score_hard_signals_daily(target_date: date) -> dict:
+    """Score hard entry filters vs trade outcomes.
+
+    Hard filters are AND-gated entry gates, not directional signals.
+    * Skipped trades: counterfactual unknown — reported as 'blocked' count
+      only, not scored (accuracy n/a, score 0).
+    * Traded trades: all passed every hard filter, so no single filter can
+      be credited or blamed for the outcome. Reported collectively in the
+      insights text, not per-filter.
+
+    All entries tagged type="hard".
+    """
+    scoring = {}
+    hard_filters = ["body_filter", "premium_atr", "volume_filter", "late_entry",
+                    "paper_mode", "position_open", "daily_loss", "window"]
+
+    for tag in EXPERIMENTS:
+        sig_path = BASE / f"live_paper_trade_log_{tag}_signals.csv"
+        sig = _read_csv(sig_path)
+        if sig is None or sig.empty:
+            continue
+
+        sig = sig.copy()
+        if "signal_time" in sig.columns:
+            sig["signal_time"] = pd.to_datetime(sig["signal_time"], errors="coerce")
+            sig = sig[sig["signal_time"].dt.date == target_date]
+
+        if "decision" not in sig.columns:
+            continue
+
+        # Count skips per hard filter reason (informational, not scored)
+        skipped = sig[sig["decision"] == "SKIPPED"]
+        for _, row in skipped.iterrows():
+            reason = row.get("skip_reason")
+            if pd.isna(reason) or reason not in hard_filters:
+                continue
+            key = f"hard:{reason}"
+            if key not in scoring:
+                scoring[key] = {"type": "hard", "signal": reason, "calls": 0,
+                                "correct": 0, "incorrect": 0, "neutral": 0,
+                                "blocked": 0}
+            scoring[key]["blocked"] += 1
+
+    # Hard filters are not directionally scorable (counterfactual unknown
+    # for blocks; AND-gated for trades). Accuracy and score remain n/a/0.
+    for key, v in scoring.items():
+        v["accuracy"] = None
+        v["score"] = 0
+
+    return scoring
+
+
+def _print_signal_scoring(scoring: dict, line) -> None:
     if not scoring:
-        line("  No soft-signal vs outcome data available for scoring today.")
+        line("  No signal vs outcome data available for scoring today.")
         line("")
         return
 
-    line("  Soft signal           Calls  Correct Incorrect Neutral Accuracy Score")
-    line("  --------------------  -----  ------- --------- ------- -------- -----")
-    for col in sorted(scoring, key=lambda c: -scoring[c]["score"]):
-        v = scoring[col]
+    line("  Type   Signal              Calls  Correct Incorrect Neutral Blocked Accuracy Score")
+    line("  -----  --------------------  -----  ------- --------- ------- ------- -------- -----")
+    # Sort: soft first by score desc, then hard by blocked count desc
+    soft_items = [(k, v) for k, v in scoring.items() if v["type"] == "soft"]
+    hard_items = [(k, v) for k, v in scoring.items() if v["type"] == "hard"]
+    soft_items.sort(key=lambda x: -x[1]["score"])
+    hard_items.sort(key=lambda x: -x[1]["blocked"])
+    ordered = soft_items + hard_items
+
+    for key, v in ordered:
         acc = f"{v['accuracy']:.0f}%" if v["accuracy"] is not None else "n/a"
-        line(f"  {col:<20} {v['calls']:>5}  {v['correct']:>7}  {v['incorrect']:>9}  {v['neutral']:>7}  {acc:>8}  {v['score']:>6}")
+        blocked = v.get("blocked", 0)
+        sig = v["signal"]
+        line(f"  {v['type']:<5} {sig:<20} {v['calls']:>5}  {v['correct']:>7}  {v['incorrect']:>9}  {v['neutral']:>7}  {blocked:>7}  {acc:>8}  {v['score']:>6}")
     line("")
-    line("  Scoring rules (LONG trades only): bearish signal on DOWN/FLAT outcome = correct;")
-    line("  bullish signal on UP outcome = correct; neutral reads are not counted.")
-    line("  Score = correct - incorrect. Single-day sample, not statistically validated.")
+    line("  Scoring rules (LONG trades only):")
+    line("  * Soft signals: bearish read on DOWN/FLAT outcome = correct; bullish read on UP = correct;")
+    line("    neutral reads are not counted. Score = correct - incorrect.")
+    line("  * Hard filters: entry gates (AND-gated). 'Blocked' = trades skipped by this filter")
+    line("    (counterfactual unknown, not scored). Accuracy/score are n/a since no single filter")
+    line("    can be credited or blamed for a traded outcome — all gates must pass together.")
+    line("  Single-day sample, not statistically validated.")
     line("")
 
 
@@ -891,12 +958,14 @@ def build_report(target_date: date) -> str:
              "this date/window yet (will populate with the next daily write).")
         line("")
 
-    # ---- Per-trade soft signal scoring ----
+    # ---- Per-trade soft/hard signal scoring ----
     line("-" * 72)
-    line("3B. SOFT SIGNAL DIRECTIONAL SCORING (per trade, today only)")
+    line("3B. SIGNAL DIRECTIONAL SCORING (per trade, today only)")
     line("-" * 72)
-    scoring = score_soft_signals_daily(target_date)
-    _print_soft_signal_scoring(scoring, line)
+    scoring = {}
+    scoring.update(score_soft_signals_daily(target_date))
+    scoring.update(score_hard_signals_daily(target_date))
+    _print_signal_scoring(scoring, line)
 
     # ---- Insights ----
     line("-" * 72)
