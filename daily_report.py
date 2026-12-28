@@ -431,6 +431,194 @@ def expE_shadow_hedge_summary(target_date: date) -> dict:
     }
 
 
+def _classify_trade_direction(outcome: Optional[str]) -> Optional[str]:
+    """Classify trade outcome direction for signal scoring."""
+    if outcome is None:
+        return None
+    o = str(outcome).strip().upper()
+    if not o or o == "NAN":
+        return None
+    if any(k in o for k in ("WIN", "TARGET", "SCALED_WIN")):
+        return "UP"
+    if any(k in o for k in ("LOSS", "STOP")):
+        return "DOWN"
+    if any(k in o for k in ("STAGNATION", "EOD", "SQUARE-OFF", "TRAIL")):
+        return "FLAT"
+    return None
+
+
+def _signal_is_bearish(row: pd.Series, signal_name: str) -> Optional[bool]:
+    """Return True if the soft signal is bearish for a LONG trade, False if bullish, None if neutral."""
+    val = row.get(signal_name)
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return None
+
+    if signal_name == "gex_regime":
+        s = str(val).lower()
+        if s == "negative":
+            return True
+        if s == "positive":
+            return False
+        return None
+
+    if signal_name == "pcr_oi":
+        try:
+            f = float(val)
+            if f > 1.0:
+                return True
+            if f < 0.8:
+                return False
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    if signal_name == "realized_vs_implied_ratio":
+        try:
+            return float(val) < 1.0
+        except (TypeError, ValueError):
+            return None
+
+    if signal_name == "whiplash_level":
+        s = str(val).upper()
+        if s in ("ELEVATED", "HIGH"):
+            return True
+        if s == "LOW":
+            return None
+        return None
+
+    if signal_name == "option_straddle_pct":
+        try:
+            return float(val) < 1.0
+        except (TypeError, ValueError):
+            return None
+
+    if signal_name == "option_move_major":
+        try:
+            f = float(val)
+            if f > 0:
+                return True
+            if f == 0:
+                return None
+        except (TypeError, ValueError):
+            s = str(val).lower()
+            if s == "true":
+                return True
+            if s == "false":
+                return None
+        return None
+
+    if signal_name == "soft_alerts":
+        s = str(val)
+        if "ew_ff_breadth_divergence" in s or "index_up_breadth_weak" in s:
+            return True
+        return None
+
+    if signal_name == "arb_basis_direction":
+        if str(val) == "index_rich":
+            return True
+        return None
+
+    if signal_name == "option_flow_bias":
+        s = str(val).lower()
+        if s == "bearish":
+            return True
+        if s == "bullish":
+            return False
+        return None
+
+    return None
+
+
+def score_soft_signals_daily(target_date: date) -> dict:
+    """Score each soft signal's directional call vs trade outcome for all experiments.
+
+    A bearish soft signal on a LONG trade that ends DOWN or FLAT = correct.
+    A bullish soft signal on a LONG trade that ends UP = correct.
+    Neutral reads are not counted. Score = correct - incorrect.
+    """
+    scoring = {}
+    signal_cols = [
+        "gex_regime", "pcr_oi", "realized_vs_implied_ratio", "whiplash_level",
+        "option_straddle_pct", "option_move_major", "soft_alerts",
+        "arb_basis_direction", "option_flow_bias",
+    ]
+
+    for tag in EXPERIMENTS:
+        sig_path = BASE / f"live_paper_trade_log_{tag}_signals.csv"
+        trd_path = BASE / f"live_paper_trade_log_{tag}.csv"
+        sig = _read_csv(sig_path)
+        trd = _read_csv(trd_path)
+        if sig is None or sig.empty or trd is None or trd.empty:
+            continue
+
+        sig = sig.copy()
+        trd = trd.copy()
+        if "signal_time" in sig.columns:
+            sig["signal_time"] = pd.to_datetime(sig["signal_time"], errors="coerce")
+            sig = sig[sig["signal_time"].dt.date == target_date]
+        if "entry_time" in trd.columns:
+            trd["entry_time"] = pd.to_datetime(trd["entry_time"], errors="coerce")
+            trd = trd[trd["entry_time"].dt.date == target_date]
+
+        if "signal_id" not in sig.columns or "signal_id" not in trd.columns:
+            continue
+
+        merged = sig.merge(
+            trd[["signal_id", "net_r", "outcome"]],
+            on="signal_id", how="inner", suffixes=("", "_trade")
+        )
+        if merged.empty:
+            continue
+
+        merged["_direction"] = merged["outcome"].apply(_classify_trade_direction)
+
+        for col in signal_cols:
+            if col not in merged.columns:
+                continue
+            if col not in scoring:
+                scoring[col] = {"calls": 0, "correct": 0, "incorrect": 0, "neutral": 0}
+
+            for _, row in merged.iterrows():
+                bearish = _signal_is_bearish(row, col)
+                if bearish is None:
+                    scoring[col]["neutral"] += 1
+                    continue
+                scoring[col]["calls"] += 1
+                direction = row["_direction"]
+                if direction == "DOWN":
+                    scoring[col]["correct" if bearish else "incorrect"] += 1
+                elif direction == "FLAT":
+                    scoring[col]["correct" if bearish else "incorrect"] += 1
+                elif direction == "UP":
+                    scoring[col]["incorrect" if bearish else "correct"] += 1
+
+    for col, v in scoring.items():
+        total = v["correct"] + v["incorrect"]
+        v["accuracy"] = (v["correct"] / total * 100) if total else None
+        v["score"] = v["correct"] - v["incorrect"]
+
+    return scoring
+
+
+def _print_soft_signal_scoring(scoring: dict, line) -> None:
+    if not scoring:
+        line("  No soft-signal vs outcome data available for scoring today.")
+        line("")
+        return
+
+    line("  Soft signal           Calls  Correct Incorrect Neutral Accuracy Score")
+    line("  --------------------  -----  ------- --------- ------- -------- -----")
+    for col in sorted(scoring, key=lambda c: -scoring[c]["score"]):
+        v = scoring[col]
+        acc = f"{v['accuracy']:.0f}%" if v["accuracy"] is not None else "n/a"
+        line(f"  {col:<20} {v['calls']:>5}  {v['correct']:>7}  {v['incorrect']:>9}  {v['neutral']:>7}  {acc:>8}  {v['score']:>6}")
+    line("")
+    line("  Scoring rules (LONG trades only): bearish signal on DOWN/FLAT outcome = correct;")
+    line("  bullish signal on UP outcome = correct; neutral reads are not counted.")
+    line("  Score = correct - incorrect. Single-day sample, not statistically validated.")
+    line("")
+
+
 def fmt_money(x: Optional[float]) -> str:
     if x is None or (isinstance(x, float) and pd.isna(x)):
         return "n/a"
@@ -702,6 +890,13 @@ def build_report(target_date: date) -> str:
         line("  Paper-only shadow hedge: no live shadow fields recorded for "
              "this date/window yet (will populate with the next daily write).")
         line("")
+
+    # ---- Per-trade soft signal scoring ----
+    line("-" * 72)
+    line("3B. SOFT SIGNAL DIRECTIONAL SCORING (per trade, today only)")
+    line("-" * 72)
+    scoring = score_soft_signals_daily(target_date)
+    _print_soft_signal_scoring(scoring, line)
 
     # ---- Insights ----
     line("-" * 72)
