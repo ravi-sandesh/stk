@@ -543,6 +543,284 @@ def test_daily_row_upsert_bool_soft_fields():
           str(df[[c for c in df.columns if "soft_" in c]].to_dict("records")))
 
 
+def test_reviewed_soft_signal_helpers():
+    check("gex regime positive", so.classify_gex_regime(123.0) == "positive")
+    check("gex regime negative", so.classify_gex_regime(-1.0) == "negative")
+    check("gex regime neutral", so.classify_gex_regime(0.0) == "neutral")
+    check("gex regime unavailable", so.classify_gex_regime(None) == "")
+    check("vix change pct",
+          abs((so.compute_vix_change_pct(22.0, 20.0) or 0.0) - 10.0) < 1e-6)
+    check("vix change unavailable",
+          so.compute_vix_change_pct(None, 20.0) is None)
+    v1 = so.compute_vix1d_proxy(vix_pct=13.0, straddle_pct=1.2, dte_days=4.0)
+    check("vix1d prefers scaled straddle",
+          abs(v1["vix1d_proxy"] - 0.6) < 1e-6
+          and v1["vix1d_source"] == "atm_straddle_daily_scaled", str(v1))
+    v2 = so.compute_vix1d_proxy(vix_pct=15.75, straddle_pct=None, dte_days=None)
+    check("vix1d falls back to vix/sqrt252",
+          abs(v2["vix1d_proxy"] - 15.75 / (252 ** 0.5)) < 0.001
+          and v2["vix1d_source"] == "vix_sqrt252", str(v2))
+    v3 = so.compute_vix1d_proxy()
+    check("vix1d fail-open",
+          v3["vix1d_proxy"] is None and v3["vix1d_source"] == "")
+    df = pd.DataFrame(
+        {"high": [25010.0, 25050.0], "low": [24990.0, 25010.0],
+         "close": [25000.0, 25040.0]},
+        index=pd.to_datetime(["2026-12-28 09:15", "2026-12-28 09:30"]))
+    vw = so.compute_vwap_proxy(df, spot=25100.0)
+    twap = ((25010 + 24990 + 25000) / 3.0
+            + (25050 + 25010 + 25040) / 3.0) / 2.0
+    expected = (25100.0 - twap) / twap * 100.0
+    check("vwap proxy distance and label",
+          vw["vwap_proxy"] == "spot_twap_15m_session"
+          and vw["vwap_side"] == "above"
+          and abs(vw["spot_vs_vwap_pct"] - round(expected, 4)) < 1e-6
+          and abs(vw["vwap_proxy_value"] - round(twap, 2)) < 0.02, str(vw))
+    vw_none = so.compute_vwap_proxy(None, 25100.0)
+    check("vwap proxy fail-open",
+          vw_none["spot_vs_vwap_pct"] is None and vw_none["vwap_side"] == "")
+    long_wick = so.compute_wick_rejection_ratio(
+        25000, 25060, 24980, 25020, "LONG")
+    short_wick = so.compute_wick_rejection_ratio(
+        25000, 25020, 24940, 24980, "SHORT")
+    check("wick rejection long/short",
+          long_wick == 0.5 and short_wick == 0.5,
+          f"{long_wick} / {short_wick}")
+    check("wick rejection fail-open",
+          so.compute_wick_rejection_ratio(
+              25000, 25000, 25000, 25000, "LONG") is None)
+    check("volume ratio", so.compute_volume_ratio(3000, 1500) == 2.0)
+    check("volume ratio fail-open",
+          so.compute_volume_ratio(None, 1500) is None)
+    f1 = so.compute_confirmation_flags(2, True)
+    f0 = so.compute_confirmation_flags(1, False)
+    f_none = so.compute_confirmation_flags(None, None)
+    check("confirmation flags",
+          f1["would_pass_second_close"] is True
+          and f1["would_pass_retest"] is True
+          and f0["would_pass_second_close"] is False
+          and f0["would_pass_retest"] is False
+          and f_none["would_pass_second_close"] is None
+          and f_none["would_pass_retest"] is None,
+          str((f1, f0, f_none)))
+
+
+def _load_soft_test_module(name, filename):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_reviewed_soft_dummy(mod, bar_ts):
+    class _Dummy:
+        pass
+
+    d = _Dummy()
+    d.cfg = mod.StrategyConfig(soft_observability=True)
+    d.indices = ["NIFTY"]
+    d.tag = "test"
+    d.constituent_impact_snapshots = {"NIFTY": {
+        "breadth_pct": 60.0, "ff_move_pct": 0.4, "ff_breadth_pct": 55.0,
+        "breadth_gap_pct": -5.0, "breadth_weight_divergence": False,
+        "breadth_ex_top5_pct": 58.0, "ff_move_ex_top5_pct": 0.1,
+        "dispersion_pct": 1.6, "weight_coverage": 95.0,
+        "top5_weight_pct": 70.0, "top5_impact_pp": 0.3, "rest_impact_pp": 0.1,
+        "sectors": [], "daily_regime": {}, "asof": "2026-12-28 10:00",
+    }}
+    d.soft_latest = {"NIFTY": {
+        "index_day_chg_pct": 0.1, "breadth_divergence": "aligned_up",
+        "breadth_ma3": 58.0, "breadth_ma5": 57.0, "alerts": [],
+    }}
+    d.soft_signal_latest = {}
+    d.option_positioning = {"NIFTY": {
+        "pcr_oi": 0.8, "gex_proxy_cr": -500.0, "call_oi": 1000,
+        "put_oi": 800, "expiry": "2026-12-31", "oi_buildup": "neutral",
+        "oi_change_pct": 2.5, "spot_change_pct": 0.1,
+        "atm_straddle_pct": 1.2, "dte_days": 4.0,
+        "option_straddle_chg_pct": 5.0, "option_oi_chg_pct": 2.5,
+        "option_spot_chg_pct": 0.1, "option_pcr_chg": -0.12,
+        "option_gex_chg_cr": -220.0, "option_move_major": False,
+        "option_move_reasons": "", "option_straddle_direction": "expansion",
+    }}
+    d.arbitrage_latest = {"NIFTY": {}}
+    d.basket_hedge_latest = {"NIFTY": {}}
+    d.whiplash_latest = {"NIFTY": {}}
+    d.shadow_hedge_latest = {"NIFTY": {}}
+    d.flow_snapshot = {}
+    d.constituent_breakouts = {"NIFTY": {}}
+    d._daily_closes_cache = {"NIFTY": None}
+    d._today_open = {"NIFTY": 25000.0}
+    d._prev_close = {"NIFTY": 24980.0}
+    d.last_spot_price = {"NIFTY": 25100.0}
+    d.india_vix = 20.0
+    d.vix_prev_close = 18.75
+    d.global_index_asia_pct = 0.1
+    d.global_index_asia_prob = 55.0
+    d.global_index_asia_bias = "NEUTRAL"
+    d.indicator_df = {"NIFTY": pd.DataFrame(
+        {"high": [25010.0, 25050.0], "low": [24990.0, 25010.0],
+         "close": [25000.0, 25040.0]},
+        index=pd.to_datetime(["2026-12-28 09:15", "2026-12-28 09:30"]))}
+    d._fut_vol_cache = {"NIFTY": {
+        bar_ts - timedelta(minutes=30): 1000.0,
+        bar_ts - timedelta(minutes=15): 2000.0,
+        bar_ts: 3000.0,
+    }}
+    d._futures_volume = lambda idx, ts: d._fut_vol_cache[idx].get(ts)
+    d._breakout_level = {"NIFTY": 25000.0}
+    d._breakout_side = {"NIFTY": "LONG"}
+    d._breakout_close_count = {"NIFTY": 2}
+    d._breakout_retest_seen = {"NIFTY": True}
+    d._calendar_context = lambda idx: {
+        "nearest_expiry": "2026-12-31", "days_to_expiry": 3,
+        "is_expiry_day": False, "is_monthly_expiry": False,
+        "days_to_monthly_expiry": 3, "rebalance_window": False,
+        "rebalance_phase": "", "rebalance_days": None, "rebalance_date": "",
+    }
+    d._shadow_hedge_context = lambda: {}
+    return d
+
+
+def test_reviewed_soft_fields_on_both_bots():
+    bar_ts = datetime(2026, 12, 28, 10, 15)
+    ev = {"candle_open": 25000.0, "candle_high": 25060.0,
+          "candle_low": 24980.0, "candle_close": 25020.0}
+    for label, mod in (
+        ("expE", _load_soft_test_module(
+            "expE_reviewed_soft_test", "live_kite_api_paper_trading_expE.py")),
+        ("expC/expD", _load_soft_test_module(
+            "base_reviewed_soft_test", "live_kite_api_paper_trading.py")),
+    ):
+        d = _make_reviewed_soft_dummy(mod, bar_ts)
+        orig_corr = mod.compute_index_correlation
+        mod.compute_index_correlation = lambda *a, **k: {
+            "corr": 0.5, "window": 20, "regime": "aligned", "n_obs": 30}
+        try:
+            fields = mod.LivePaperTrader._soft_signal_fields(
+                d, "NIFTY", side="LONG", ev=ev, candle_start=bar_ts)
+        finally:
+            mod.compute_index_correlation = orig_corr
+        check(f"{label} reviewed signal soft fields",
+              fields.get("option_pcr_chg") == -0.12
+              and fields.get("option_gex_chg_cr") == -220.0
+              and fields.get("gex_regime") == "negative"
+              and abs(fields.get("vix_change_pct", 0.0) - 6.667) < 1e-6
+              and fields.get("vix1d_proxy") == 0.6
+              and fields.get("vix1d_source") == "atm_straddle_daily_scaled"
+              and fields.get("vwap_proxy") == "spot_twap_15m_session"
+              and fields.get("vwap_side") == "above"
+              and fields.get("spot_vs_vwap_pct") is not None
+              and fields.get("wick_rejection_ratio") == 0.5
+              and fields.get("volume_ratio") == 2.0
+              and fields.get("would_pass_second_close") is True
+              and fields.get("would_pass_retest") is True,
+              str({k: fields.get(k) for k in (
+                  "option_pcr_chg", "option_gex_chg_cr", "gex_regime",
+                  "vix_change_pct", "vix1d_proxy", "vix1d_source",
+                  "vwap_proxy", "vwap_side", "spot_vs_vwap_pct",
+                  "wick_rejection_ratio", "volume_ratio",
+                  "would_pass_second_close", "would_pass_retest")}))
+        # Daily summary exposes the same fields with the per-index prefix.
+        d.soft_signal_latest = {"NIFTY": {
+            "wick_rejection_ratio": 0.5, "volume_ratio": 2.0,
+            "would_pass_second_close": True, "would_pass_retest": True,
+        }}
+        row = mod.LivePaperTrader._soft_daily_row(d)
+        check(f"{label} reviewed daily soft fields",
+              row.get("soft_nifty_option_pcr_chg") == -0.12
+              and row.get("soft_nifty_option_gex_chg_cr") == -220.0
+              and row.get("soft_nifty_gex_regime") == "negative"
+              and abs(row.get("soft_nifty_vix_change_pct", 0.0) - 6.667) < 1e-6
+              and row.get("soft_nifty_vix1d_proxy") == 0.6
+              and row.get("soft_nifty_vix1d_source")
+              == "atm_straddle_daily_scaled"
+              and row.get("soft_nifty_vwap_proxy") == "spot_twap_15m_session"
+              and row.get("soft_nifty_vwap_side") == "above"
+              and row.get("soft_nifty_spot_vs_vwap_pct") is not None
+              and row.get("soft_nifty_wick_rejection_ratio") == 0.5
+              and row.get("soft_nifty_volume_ratio") == 2.0
+              and row.get("soft_nifty_would_pass_second_close") is True
+              and row.get("soft_nifty_would_pass_retest") is True,
+              str({k: row.get(k) for k in (
+                  "soft_nifty_option_pcr_chg",
+                  "soft_nifty_option_gex_chg_cr",
+                  "soft_nifty_gex_regime", "soft_nifty_vix_change_pct",
+                  "soft_nifty_vix1d_proxy", "soft_nifty_vix1d_source",
+                  "soft_nifty_vwap_proxy", "soft_nifty_vwap_side",
+                  "soft_nifty_spot_vs_vwap_pct",
+                  "soft_nifty_wick_rejection_ratio",
+                  "soft_nifty_volume_ratio",
+                  "soft_nifty_would_pass_second_close",
+                  "soft_nifty_would_pass_retest")}))
+
+
+def test_base_option_positioning_port():
+    mod = _load_soft_test_module(
+        "base_option_pos_test", "live_kite_api_paper_trading.py")
+    check("base bot has option positioning and flows hooks",
+          hasattr(mod.LivePaperTrader, "_fetch_option_positioning")
+          and hasattr(mod.LivePaperTrader, "_maybe_fetch_flows"))
+
+    class _Dummy:
+        pass
+
+    d = _Dummy()
+    d.cfg = mod.StrategyConfig(
+        soft_observability=True, option_positioning_strikes=2)
+    d.indices = ["NIFTY"]
+    d._last_option_positioning_fetch = None
+    d.last_spot_price = {"NIFTY": 25050.0}
+    d.india_vix = 15.0
+    d.option_positioning = {}
+    d.oi_history = {}
+    rows = []
+    for strike in (25000, 25100):
+        for typ in ("CE", "PE"):
+            rows.append({
+                "name": "NIFTY", "segment": "NFO-OPT",
+                "expiry": pd.Timestamp("2026-12-31"),
+                "strike": float(strike), "instrument_type": typ,
+                "lot_size": 75,
+                "tradingsymbol": f"NIFTY{strike}{typ}",
+            })
+    d.instruments_nfo = pd.DataFrame(rows)
+    state = {"call_oi": 1200.0, "put_oi": 800.0}
+
+    class _Kite:
+        def quote(self, keys):
+            return {
+                k: {
+                    "oi": (state["call_oi"] if k.endswith("CE")
+                           else state["put_oi"]),
+                    "last_price": 100.0 if k.endswith("CE") else 80.0,
+                }
+                for k in keys
+            }
+
+    d.kite = _Kite()
+    orig_now = mod.now_ist
+    try:
+        mod.now_ist = lambda: datetime(2026, 12, 28, 10, 0)
+        mod.LivePaperTrader._fetch_option_positioning(d)
+        first = dict(d.option_positioning.get("NIFTY") or {})
+        state["call_oi"] = 1500.0
+        state["put_oi"] = 1100.0
+        mod.now_ist = lambda: datetime(2026, 12, 28, 10, 16)
+        mod.LivePaperTrader._fetch_option_positioning(d)
+        second = dict(d.option_positioning.get("NIFTY") or {})
+    finally:
+        mod.now_ist = orig_now
+    check("base option positioning populates movement fields",
+          bool(first) and bool(second)
+          and second.get("option_pcr_chg") is not None
+          and second.get("option_gex_chg_cr") is not None
+          and second.get("oi_buildup") is not None,
+          str(second))
+
+
 def main():
     test_option_movement_and_flow()
     test_basis_arbitrage()
@@ -552,6 +830,9 @@ def main():
     test_shadow_hedge_accounting()
     test_expE_soft_signal_fields_integration()
     test_daily_row_upsert_bool_soft_fields()
+    test_reviewed_soft_signal_helpers()
+    test_reviewed_soft_fields_on_both_bots()
+    test_base_option_positioning_port()
     if FAILS:
         print(f"\n{len(FAILS)} FAILED: {FAILS}")
         return 1

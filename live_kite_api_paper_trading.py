@@ -106,14 +106,21 @@ from shadow_early_exit import ShadowEarlyExitTracker
 from constituent_impact import (fetch_constituent_impacts,
                                  format_constituent_impact,
                                  fetch_constituent_breakouts)
-from soft_observability import (close_shadow_hedge,
+from soft_observability import (classify_gex_regime,
+                                close_shadow_hedge,
                                 compute_basis_arbitrage,
+                                compute_confirmation_flags,
                                 compute_gap_from_prev_close,
                                 compute_hedge_overlay_impact,
                                 compute_index_correlation,
                                 compute_option_movement,
                                 compute_option_positioning,
+                                compute_vix1d_proxy,
+                                compute_vix_change_pct,
+                                compute_volume_ratio,
+                                compute_vwap_proxy,
                                 compute_whiplash_risk,
+                                compute_wick_rejection_ratio,
                                 evaluate_basket_hedge,
                                 expiry_calendar,
                                 fetch_fii_dii_flows,
@@ -186,6 +193,7 @@ STRIKE_STEP = 50                    # Nifty strike grid
 BANKNIFTY_STRIKE_STEP = 100         # Bank Nifty strike grid
 SENSEX_STRIKE_STEP = 100            # BSE SENSEX strike grid
 # Soft observability breadcrumb windows (log-only, expE-style).
+SOFT_OPTION_POSITIONING_INTERVAL_SECONDS = 900
 SOFT_BREADTH_WINDOWS = (3, 5)
 
 # Indices traded live (one position per index, per statergy.txt).
@@ -1175,6 +1183,9 @@ class LivePaperTrader:
         # Handbook rule 9 / rule 1 state (global, shared across indices).
         self.india_vix: Optional[float] = None
         self.last_vix_time: Optional[datetime] = None
+        # Previous session's India VIX close, used only for the log-only
+        # vix_change_pct soft field.
+        self.vix_prev_close: Optional[float] = None
         # Global-index trend snapshot (fetched via yfinance, keyed by display
         # name): {"price": float, "prev_close": float, "change_pts": float,
         # "change_pct": float, "trend": "UP"/"DOWN"/"FLAT", "ts": datetime}
@@ -1203,6 +1214,10 @@ class LivePaperTrader:
             i: None for i in self.indices
         }
         self.soft_latest: dict[str, dict] = {i: {} for i in self.indices}
+        # Last signal-bar soft metrics per index (log-only), surfaced in the
+        # daily.csv summary row.
+        self.soft_signal_latest: dict[str, dict] = {
+            i: {} for i in self.indices}
         self.arbitrage_latest: dict[str, dict] = {i: {} for i in self.indices}
         self.basket_hedge_latest: dict[str, dict] = {i: {} for i in self.indices}
         self.whiplash_latest: dict[str, dict] = {i: {} for i in self.indices}
@@ -1226,6 +1241,18 @@ class LivePaperTrader:
         self._today_open: dict[str, Optional[float]] = {
             i: None for i in self.indices}
         self.flow_snapshot: dict = {}
+        self._last_flow_attempt_date: Optional[date] = None
+        self._flows_inflight = False
+        # Breakout tracking for log-only entry-confirmation counterfactuals
+        # (would_pass_second_close / would_pass_retest). Never gates entries.
+        self._breakout_level: dict[str, Optional[float]] = {
+            i: None for i in self.indices}
+        self._breakout_side: dict[str, Optional[str]] = {
+            i: None for i in self.indices}
+        self._breakout_close_count: dict[str, int] = {
+            i: 0 for i in self.indices}
+        self._breakout_retest_seen: dict[str, bool] = {
+            i: False for i in self.indices}
         self.day_realized_pnl = 0.0
         self.trading_halted_today = False
         self.halt_reason = ""
@@ -1538,8 +1565,35 @@ class LivePaperTrader:
         ts = last.get("date")
         if ts is not None:
             self.last_vix_time = pd.Timestamp(ts).to_pydatetime().replace(tzinfo=None)
-        logging.info("India VIX warm-up: %.2f (as of %s) | min allowed %.2f",
-                     self.india_vix, self.last_vix_time, self.cfg.vix_min)
+        # Capture the prior session's close for the log-only vix_change_pct
+        # soft field. On a pre-open start every row is from a prior day, so the
+        # last row is the prior close; on a mid-session restart skip today's
+        # bars and use the last prior-day bar.
+        try:
+            today = now_ist().date()
+            prev_close = None
+            for row in reversed(rows):
+                row_ts = pd.Timestamp(row.get("date"))
+                if pd.isna(row_ts):
+                    continue
+                if row_ts.tzinfo is not None:
+                    row_ts = row_ts.tz_localize(None)
+                if row_ts.date() < today:
+                    prev_close = float(row.get("close"))
+                    break
+            if prev_close is None and len(rows) >= 2:
+                prev_close = float(rows[-2].get("close"))
+            if prev_close is not None and np.isfinite(prev_close) \
+                    and prev_close > 0:
+                self.vix_prev_close = prev_close
+        except Exception:
+            pass
+        logging.info("India VIX warm-up: %.2f (as of %s) | prev_close %s | "
+                     "min allowed %.2f",
+                     self.india_vix, self.last_vix_time,
+                     "n/a" if self.vix_prev_close is None
+                     else f"{self.vix_prev_close:.2f}",
+                     self.cfg.vix_min)
 
     # ---------------------------------------------------- global index trend
     def _fetch_global_index_trends(self) -> None:
@@ -1716,6 +1770,157 @@ class LivePaperTrader:
             self.constituent_impact_snapshots[snap["index"]] = snap
             logging.info(format_constituent_impact(snap))
 
+    def _fetch_option_positioning(self) -> None:
+        """Best-effort PCR(OI) and gamma-exposure proxy via Kite (log-only).
+
+        One batched quote request across NIFTY/BANKNIFTY nearest-expiry options
+        around the money. GEX is a Black-Scholes proxy using India VIX as the
+        IV input because Kite quotes do not carry IV/greeks. Fails OPEN.
+        """
+        if not getattr(self.cfg, "soft_observability", False):
+            return
+        now = now_ist()
+        interval = SOFT_OPTION_POSITIONING_INTERVAL_SECONDS
+        if (self._last_option_positioning_fetch is not None
+                and interval_bucket(now, interval)
+                == interval_bucket(self._last_option_positioning_fetch, interval)):
+            return
+        self._last_option_positioning_fetch = now
+        df = self.instruments_nfo
+        if df is None or df.empty:
+            return
+        rows_by_index: dict[str, list[dict]] = {}
+        today = now.date()
+        strikes_each_side = max(1, int(getattr(
+            self.cfg, "option_positioning_strikes", 10)))
+        for index in self.indices:
+            if index not in ("NIFTY", "BANKNIFTY"):
+                continue
+            spot = self.last_spot_price.get(index)
+            if spot is None or not np.isfinite(float(spot)) or float(spot) <= 0:
+                continue
+            spot = float(spot)
+            try:
+                chain = df[(df["name"] == index) &
+                           (df["segment"] == "NFO-OPT")].copy()
+                if chain.empty:
+                    continue
+                chain["expiry"] = pd.to_datetime(chain["expiry"], errors="coerce")
+                chain = chain[chain["expiry"].dt.date >= today]
+                if chain.empty:
+                    continue
+                nearest = chain["expiry"].dt.date.min()
+                chain = chain[chain["expiry"].dt.date == nearest]
+                chain["strike"] = pd.to_numeric(chain["strike"], errors="coerce")
+                chain = chain.dropna(subset=["strike"])
+                strikes = sorted(chain["strike"].unique())
+                if not strikes:
+                    continue
+                atm = min(strikes, key=lambda s: abs(float(s) - spot))
+                atm_idx = strikes.index(atm)
+                lo = max(0, atm_idx - strikes_each_side)
+                hi = min(len(strikes), atm_idx + strikes_each_side + 1)
+                selected = set(strikes[lo:hi])
+                chain = chain[chain["strike"].isin(selected) &
+                              chain["instrument_type"].isin(["CE", "PE"])]
+                rows = chain[[
+                    "tradingsymbol", "strike", "instrument_type",
+                    "lot_size", "expiry"]].to_dict("records")
+                if rows:
+                    rows_by_index[index] = rows
+            except Exception as exc:
+                logging.debug("Option chain selection failed for %s: %s", index, exc)
+        if not rows_by_index:
+            return
+        keys = [f"NFO:{r['tradingsymbol']}"
+                for rows in rows_by_index.values() for r in rows]
+        try:
+            quotes = self.kite.quote(keys)
+        except Exception as exc:
+            logging.debug("Option positioning quote failed (fail-open): %s: %s",
+                          type(exc).__name__, exc)
+            return
+        for index, rows in rows_by_index.items():
+            spot = self.last_spot_price.get(index)
+            try:
+                pos = compute_option_positioning(
+                    rows, quotes if isinstance(quotes, dict) else {},
+                    float(spot) if spot is not None else None,
+                    vix_pct=self.india_vix, now=now)
+            except Exception as exc:
+                logging.debug("Option positioning compute failed for %s: %s",
+                              index, exc)
+                pos = None
+            if pos is None:
+                continue
+            prev_pos = self.option_positioning.get(index)
+            # OI build-up type (log-only, soft): compares current OI vs previous
+            # and spot change to classify market structure.
+            prev = self.oi_history.get(index)
+            spot = self.last_spot_price.get(index)
+            if prev is not None and spot is not None:
+                try:
+                    spot_change_pct = (float(spot) - float(prev["spot"])) / float(prev["spot"]) * 100.0
+                    total_oi_now = float(pos.get("call_oi", 0) or 0) + float(pos.get("put_oi", 0) or 0)
+                    total_oi_prev = float(prev.get("call_oi", 0) or 0) + float(prev.get("put_oi", 0) or 0)
+                    oi_change_pct = (total_oi_now - total_oi_prev) / total_oi_prev * 100.0 if total_oi_prev else 0.0
+                    if spot_change_pct > 0 and oi_change_pct > 0:
+                        buildup = "long_build_up"
+                    elif spot_change_pct > 0 and oi_change_pct < 0:
+                        buildup = "short_covering"
+                    elif spot_change_pct < 0 and oi_change_pct > 0:
+                        buildup = "short_build_up"
+                    elif spot_change_pct < 0 and oi_change_pct < 0:
+                        buildup = "long_unwinding"
+                    else:
+                        buildup = "neutral"
+                    pos["oi_buildup"] = buildup
+                    pos["oi_change_pct"] = round(oi_change_pct, 2)
+                    pos["spot_change_pct"] = round(spot_change_pct, 2)
+                except Exception:
+                    pass
+            # Option-market movement vs previous snapshot (log-only, soft):
+            # straddle premium proxy, OI build-up, PCR/GEX shift and spot move.
+            try:
+                pos.update(compute_option_movement(pos, prev_pos))
+            except Exception as exc:
+                logging.debug("Option movement failed for %s: %s", index, exc)
+            self.option_positioning[index] = pos
+            self.oi_history[index] = {
+                "call_oi": pos.get("call_oi"),
+                "put_oi": pos.get("put_oi"),
+                "spot": float(spot) if spot is not None else None,
+                "ts": now.isoformat(),
+            }
+            logging.info(format_option_positioning(index, pos))
+
+    def _maybe_fetch_flows(self) -> None:
+        """Refresh daily FII/DII net flows off-thread (log-only, fail-open)."""
+        if not getattr(self.cfg, "soft_observability", False):
+            return
+        today = now_ist().date()
+        if self._last_flow_attempt_date == today or self._flows_inflight:
+            return
+        self._last_flow_attempt_date = today
+        self._flows_inflight = True
+
+        def _worker():
+            try:
+                flow = fetch_fii_dii_flows()
+                if flow:
+                    self.flow_snapshot = flow
+                    logging.info(format_flows(flow))
+            except Exception as exc:
+                logging.debug("FII/DII fetch failed (fail-open): %s", exc)
+            finally:
+                self._flows_inflight = False
+
+        try:
+            threading.Thread(target=_worker, name="flows-fetch",
+                             daemon=True).start()
+        except Exception:
+            self._flows_inflight = False
+
     def _warmup(self, index: str, notify: bool = True) -> bool:
         """Load recent 15m history so EMA50 / ADX are valid at the first live bar.
 
@@ -1854,6 +2059,22 @@ class LivePaperTrader:
                 self.last_spot_tick[index] = ts
                 if price is not None and np.isfinite(price):
                     self.last_spot_price[index] = float(price)
+                    # Retest tracking for the log-only confirmation flags
+                    # (would_pass_retest). Never gates entries.
+                    lvl = self._breakout_level[index]
+                    side = self._breakout_side[index]
+                    if (lvl is not None and side is not None
+                            and not self._breakout_retest_seen[index]):
+                        spot = float(price)
+                        buf = max(1.0, spot * 0.001)
+                        if side == "LONG" and spot <= lvl + buf:
+                            self._breakout_retest_seen[index] = True
+                            self._dbg("%s retest seen at Rs.%.2f vs breakout Rs.%.2f",
+                                      index, spot, lvl)
+                        elif side == "SHORT" and spot >= lvl - buf:
+                            self._breakout_retest_seen[index] = True
+                            self._dbg("%s retest seen at Rs.%.2f vs breakout Rs.%.2f",
+                                      index, spot, lvl)
                 closed = self.candles[index].add_tick(ts, price)
             if closed is not None:
                 self._on_candle_close(closed, index)
@@ -2011,6 +2232,41 @@ class LivePaperTrader:
             self.index_atr[index] = (float(atr_val)
                                      if atr_val is not None and pd.notna(atr_val) else None)
             self._update_rule7(curr, index)
+
+            # --- Breakout state for log-only confirmation flags ---
+            # Tracks consecutive closes beyond the active mother-candle level
+            # so would_pass_second_close / would_pass_retest can be recorded.
+            # expC/expD keep entry_confirmation="none" (no gate change).
+            mc_h = curr.get("active_mc_high")
+            mc_l = curr.get("active_mc_low")
+            close = float(curr["close"])
+            if pd.notna(mc_h) and close > mc_h:
+                self._breakout_close_count[index] += 1
+                if self._breakout_side[index] != "LONG":
+                    self._breakout_level[index] = mc_h
+                    self._breakout_side[index] = "LONG"
+                    self._breakout_close_count[index] = 1
+                    self._breakout_retest_seen[index] = False
+            elif pd.notna(mc_l) and close < mc_l:
+                self._breakout_close_count[index] += 1
+                if self._breakout_side[index] != "SHORT":
+                    self._breakout_level[index] = mc_l
+                    self._breakout_side[index] = "SHORT"
+                    self._breakout_close_count[index] = 1
+                    self._breakout_retest_seen[index] = False
+            else:
+                if self._breakout_side[index] == "LONG" and pd.notna(mc_h) \
+                        and close <= mc_h:
+                    self._breakout_close_count[index] = 0
+                    self._breakout_side[index] = None
+                    self._breakout_level[index] = None
+                    self._breakout_retest_seen[index] = False
+                elif self._breakout_side[index] == "SHORT" and pd.notna(mc_l) \
+                        and close >= mc_l:
+                    self._breakout_close_count[index] = 0
+                    self._breakout_side[index] = None
+                    self._breakout_level[index] = None
+                    self._breakout_retest_seen[index] = False
 
             candle_start = df.index[-1].to_pydatetime()
             # Gap at the open: the first bar of the day's open vs the prior
@@ -4262,7 +4518,16 @@ class LivePaperTrader:
             "event_label": self.cfg.event_label,
         }
         try:
-            row.update(self._soft_signal_fields(index))
+            soft_fields = self._soft_signal_fields(
+                index, side=signal, ev=ev, candle_start=signal_time)
+            row.update(soft_fields)
+            latest = getattr(self, "soft_signal_latest", None)
+            if isinstance(latest, dict):
+                latest[index] = {
+                    k: soft_fields.get(k) for k in (
+                        "wick_rejection_ratio", "volume_ratio",
+                        "would_pass_second_close", "would_pass_retest")
+                }
         except Exception as exc:
             logging.debug("Soft signal fields failed: %s", exc)
         return row
@@ -4350,10 +4615,11 @@ class LivePaperTrader:
             # Global-index trend snapshot for Nifty movement probability.
             row.update(self._global_index_daily_row())
             # Soft observability columns for daily.csv.
-            try:
-                row.update(self._soft_daily_row())
-            except Exception as exc:
-                logging.debug("Soft daily row failed: %s", exc)
+            if getattr(self.cfg, "soft_observability", False):
+                try:
+                    row.update(self._soft_daily_row())
+                except Exception as exc:
+                    logging.debug("Soft daily row failed: %s", exc)
             with self._csv_lock:
                 path = self._daily_csv_path
                 existing = None
@@ -4701,7 +4967,9 @@ class LivePaperTrader:
                         "rebalance_days": None, "rebalance_date": ""})
         return out
 
-    def _soft_signal_fields(self, index: str) -> dict:
+    def _soft_signal_fields(self, index: str, *, side: Optional[str] = None,
+                            ev: Optional[dict] = None,
+                            candle_start: Optional[datetime] = None) -> dict:
         """Log-only soft columns attached to every signals.csv row."""
         out: dict = {}
         try:
@@ -4963,6 +5231,67 @@ class LivePaperTrader:
             for s, d in breakouts.items():
                 if d.get("mc_breakout"):
                     alerts.append(f"const_breakout_{d.get('direction')}:{s}")
+            # --- Reviewed log-only soft fields (screenshot framework) ---
+            pos_now = self.option_positioning.get(index) or {}
+            out["option_pcr_chg"] = pos_now.get("option_pcr_chg")
+            out["option_gex_chg_cr"] = pos_now.get("option_gex_chg_cr")
+            out["gex_regime"] = classify_gex_regime(
+                pos_now.get("gex_proxy_cr"))
+            vix_val = getattr(self, "india_vix", None)
+            out["vix_change_pct"] = compute_vix_change_pct(
+                vix_val, getattr(self, "vix_prev_close", None))
+            out.update(compute_vix1d_proxy(
+                vix_pct=vix_val,
+                straddle_pct=pos_now.get("atm_straddle_pct"),
+                dte_days=pos_now.get("dte_days")))
+            intraday = None
+            idf = getattr(self, "indicator_df", None)
+            if isinstance(idf, dict):
+                intraday = idf.get(index)
+            spot = None
+            if isinstance(ev, dict):
+                spot = ev.get("candle_close")
+            if spot is None:
+                last_spots = getattr(self, "last_spot_price", None)
+                if isinstance(last_spots, dict):
+                    spot = last_spots.get(index)
+            out.update(compute_vwap_proxy(intraday=intraday, spot=spot))
+            wick = None
+            if isinstance(ev, dict) and side:
+                wick = compute_wick_rejection_ratio(
+                    ev.get("candle_open"), ev.get("candle_high"),
+                    ev.get("candle_low"), ev.get("candle_close"), side)
+            out["wick_rejection_ratio"] = wick
+            vol_ratio = None
+            try:
+                if candle_start is not None:
+                    caches = getattr(self, "_fut_vol_cache", None)
+                    cache = (caches.get(index) if isinstance(caches, dict)
+                             else None)
+                    if isinstance(cache, dict):
+                        fetch = getattr(self, "_futures_volume", None)
+                        bar_vol = (fetch(index, candle_start)
+                                   if callable(fetch)
+                                   else cache.get(candle_start))
+                        prior = [v for t, v in sorted(cache.items())
+                                 if t < candle_start]
+                        lookback = int(getattr(
+                            getattr(self, "cfg", None), "volume_lookback", 20))
+                        prior = prior[-lookback:] if lookback > 0 else []
+                        avg_vol = (sum(prior) / len(prior)) if prior else None
+                        vol_ratio = compute_volume_ratio(bar_vol, avg_vol)
+            except Exception:
+                vol_ratio = None
+            out["volume_ratio"] = vol_ratio
+            close_count = None
+            counts = getattr(self, "_breakout_close_count", None)
+            if isinstance(counts, dict):
+                close_count = counts.get(index)
+            retest_seen = None
+            retests = getattr(self, "_breakout_retest_seen", None)
+            if isinstance(retests, dict) and retests.get(index) is not None:
+                retest_seen = bool(retests.get(index))
+            out.update(compute_confirmation_flags(close_count, retest_seen))
             out["soft_alerts"] = ",".join(dict.fromkeys(alerts))
         except Exception as exc:
             logging.debug("Soft signal fields failed for %s: %s", index, exc)
@@ -5010,6 +5339,11 @@ class LivePaperTrader:
                     "option_move_major")
                 row[f"soft_{key}_option_move_reasons"] = pos.get(
                     "option_move_reasons")
+                row[f"soft_{key}_option_pcr_chg"] = pos.get("option_pcr_chg")
+                row[f"soft_{key}_option_gex_chg_cr"] = pos.get(
+                    "option_gex_chg_cr")
+                row[f"soft_{key}_gex_regime"] = classify_gex_regime(
+                    pos.get("gex_proxy_cr"))
                 arb = self.arbitrage_latest.get(index) or {}
                 row[f"soft_{key}_basis_pp"] = arb.get("basis_pp")
                 row[f"soft_{key}_basis_direction"] = arb.get("basis_direction")
@@ -5083,6 +5417,53 @@ class LivePaperTrader:
                 row[f"soft_{key}_is_expiry_day"] = cal.get("is_expiry_day")
                 row[f"soft_{key}_is_monthly_expiry"] = cal.get(
                     "is_monthly_expiry")
+                vix_val = getattr(self, "india_vix", None)
+                row[f"soft_{key}_vix_change_pct"] = compute_vix_change_pct(
+                    vix_val, getattr(self, "vix_prev_close", None))
+                vix1d = compute_vix1d_proxy(
+                    vix_pct=vix_val,
+                    straddle_pct=pos.get("atm_straddle_pct"),
+                    dte_days=pos.get("dte_days"))
+                row[f"soft_{key}_vix1d_proxy"] = vix1d.get("vix1d_proxy")
+                row[f"soft_{key}_vix1d_source"] = vix1d.get("vix1d_source")
+                intraday = None
+                idf = getattr(self, "indicator_df", None)
+                if isinstance(idf, dict):
+                    intraday = idf.get(index)
+                spot = None
+                last_spots = getattr(self, "last_spot_price", None)
+                if isinstance(last_spots, dict):
+                    spot = last_spots.get(index)
+                vwap = compute_vwap_proxy(intraday=intraday, spot=spot)
+                row[f"soft_{key}_spot_vs_vwap_pct"] = vwap.get(
+                    "spot_vs_vwap_pct")
+                row[f"soft_{key}_vwap_side"] = vwap.get("vwap_side")
+                row[f"soft_{key}_vwap_proxy"] = vwap.get("vwap_proxy")
+                row[f"soft_{key}_vwap_proxy_value"] = vwap.get(
+                    "vwap_proxy_value")
+                latest_sig = {}
+                sig_latest = getattr(self, "soft_signal_latest", None)
+                if isinstance(sig_latest, dict):
+                    latest_sig = sig_latest.get(index) or {}
+                row[f"soft_{key}_wick_rejection_ratio"] = latest_sig.get(
+                    "wick_rejection_ratio")
+                row[f"soft_{key}_volume_ratio"] = latest_sig.get("volume_ratio")
+                if "would_pass_second_close" in latest_sig:
+                    row[f"soft_{key}_would_pass_second_close"] = latest_sig.get(
+                        "would_pass_second_close")
+                    row[f"soft_{key}_would_pass_retest"] = latest_sig.get(
+                        "would_pass_retest")
+                else:
+                    counts = getattr(self, "_breakout_close_count", None)
+                    retests = getattr(self, "_breakout_retest_seen", None)
+                    flags = compute_confirmation_flags(
+                        counts.get(index) if isinstance(counts, dict) else None,
+                        (retests.get(index)
+                         if isinstance(retests, dict) else None))
+                    row[f"soft_{key}_would_pass_second_close"] = flags.get(
+                        "would_pass_second_close")
+                    row[f"soft_{key}_would_pass_retest"] = flags.get(
+                        "would_pass_retest")
             impact = self._shadow_hedge_context()
             if impact:
                 for imp_key, imp_val in impact.items():
@@ -5287,6 +5668,12 @@ class LivePaperTrader:
                 self._day_max_dd_pct = 0.0
                 self._day_open_gap = {i: None for i in self.indices}
                 self._path_last_sample = {i: None for i in self.indices}
+                self.soft_signal_latest = {i: {} for i in self.indices}
+                try:
+                    if self.india_vix is not None:
+                        self.vix_prev_close = float(self.india_vix)
+                except Exception:
+                    pass
                 self._last_daily_write = now_ist()
                 logging.info("[DAY] New session %s | capital Rs.%.2f | daily loss limit Rs.%.2f",
                              today, self.capital,
@@ -5777,6 +6164,9 @@ class LivePaperTrader:
         self._fetch_global_index_trends()
         # Constituent breadth/impact snapshot (log-only, fail-open).
         self._fetch_constituent_impact()
+        # Soft, log-only regime inputs (never gate entries).
+        self._fetch_option_positioning()
+        self._maybe_fetch_flows()
 
         # Periodic daily.csv refresh: makes the row trustworthy intraday and
         # survives a crash; the session-end write is then just the final update.

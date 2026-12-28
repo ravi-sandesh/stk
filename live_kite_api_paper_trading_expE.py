@@ -114,14 +114,21 @@ from constituent_impact import (fetch_constituent_impacts,
                                  format_constituent_impact,
                                  format_constituent_detail,
                                  fetch_constituent_breakouts)
-from soft_observability import (close_shadow_hedge,
+from soft_observability import (classify_gex_regime,
+                                close_shadow_hedge,
                                 compute_basis_arbitrage,
+                                compute_confirmation_flags,
                                 compute_gap_from_prev_close,
                                 compute_hedge_overlay_impact,
                                 compute_index_correlation,
                                 compute_option_movement,
                                 compute_option_positioning,
+                                compute_vix1d_proxy,
+                                compute_vix_change_pct,
+                                compute_volume_ratio,
+                                compute_vwap_proxy,
                                 compute_whiplash_risk,
+                                compute_wick_rejection_ratio,
                                 evaluate_basket_hedge,
                                 expiry_calendar,
                                 fetch_fii_dii_flows,
@@ -1234,6 +1241,9 @@ class LivePaperTrader:
         # Handbook rule 9 / rule 1 state (global, shared across indices).
         self.india_vix: Optional[float] = None
         self.last_vix_time: Optional[datetime] = None
+        # Previous session's India VIX close, used only for the log-only
+        # vix_change_pct soft field.
+        self.vix_prev_close: Optional[float] = None
         # Global-index trend snapshot (fetched via yfinance, keyed by display
         # name): {"price": float, "prev_close": float, "change_pts": float,
         # "change_pct": float, "trend": "UP"/"DOWN"/"FLAT", "ts": datetime}
@@ -1262,6 +1272,10 @@ class LivePaperTrader:
             i: None for i in self.indices
         }
         self.soft_latest: dict[str, dict] = {i: {} for i in self.indices}
+        # Last signal-bar soft metrics per index (log-only), surfaced in the
+        # daily.csv summary row.
+        self.soft_signal_latest: dict[str, dict] = {
+            i: {} for i in self.indices}
         self.arbitrage_latest: dict[str, dict] = {i: {} for i in self.indices}
         self.basket_hedge_latest: dict[str, dict] = {i: {} for i in self.indices}
         self.whiplash_latest: dict[str, dict] = {i: {} for i in self.indices}
@@ -1622,8 +1636,35 @@ class LivePaperTrader:
         ts = last.get("date")
         if ts is not None:
             self.last_vix_time = pd.Timestamp(ts).to_pydatetime().replace(tzinfo=None)
-        logging.info("India VIX warm-up: %.2f (as of %s) | min allowed %.2f",
-                     self.india_vix, self.last_vix_time, self.cfg.vix_min)
+        # Capture the prior session's close for the log-only vix_change_pct
+        # soft field. On a pre-open start every row is from a prior day, so the
+        # last row is the prior close; on a mid-session restart skip today's
+        # bars and use the last prior-day bar.
+        try:
+            today = now_ist().date()
+            prev_close = None
+            for row in reversed(rows):
+                row_ts = pd.Timestamp(row.get("date"))
+                if pd.isna(row_ts):
+                    continue
+                if row_ts.tzinfo is not None:
+                    row_ts = row_ts.tz_localize(None)
+                if row_ts.date() < today:
+                    prev_close = float(row.get("close"))
+                    break
+            if prev_close is None and len(rows) >= 2:
+                prev_close = float(rows[-2].get("close"))
+            if prev_close is not None and np.isfinite(prev_close) \
+                    and prev_close > 0:
+                self.vix_prev_close = prev_close
+        except Exception:
+            pass
+        logging.info("India VIX warm-up: %.2f (as of %s) | prev_close %s | "
+                     "min allowed %.2f",
+                     self.india_vix, self.last_vix_time,
+                     "n/a" if self.vix_prev_close is None
+                     else f"{self.vix_prev_close:.2f}",
+                     self.cfg.vix_min)
 
     # ---------------------------------------------------- global index trend
     def _fetch_global_index_trends(self) -> None:
@@ -2321,7 +2362,9 @@ class LivePaperTrader:
         except Exception as exc:
             logging.debug("Soft candle observability failed for %s: %s", index, exc)
 
-    def _soft_signal_fields(self, index: str) -> dict:
+    def _soft_signal_fields(self, index: str, *, side: Optional[str] = None,
+                            ev: Optional[dict] = None,
+                            candle_start: Optional[datetime] = None) -> dict:
         """Log-only soft columns attached to every signals.csv row."""
         out: dict = {}
         try:
@@ -2586,6 +2629,67 @@ class LivePaperTrader:
             for s, d in breakouts.items():
                 if d.get("mc_breakout"):
                     alerts.append(f"const_breakout_{d.get('direction')}:{s}")
+            # --- Reviewed log-only soft fields (screenshot framework) ---
+            pos_now = self.option_positioning.get(index) or {}
+            out["option_pcr_chg"] = pos_now.get("option_pcr_chg")
+            out["option_gex_chg_cr"] = pos_now.get("option_gex_chg_cr")
+            out["gex_regime"] = classify_gex_regime(
+                pos_now.get("gex_proxy_cr"))
+            vix_val = getattr(self, "india_vix", None)
+            out["vix_change_pct"] = compute_vix_change_pct(
+                vix_val, getattr(self, "vix_prev_close", None))
+            out.update(compute_vix1d_proxy(
+                vix_pct=vix_val,
+                straddle_pct=pos_now.get("atm_straddle_pct"),
+                dte_days=pos_now.get("dte_days")))
+            intraday = None
+            idf = getattr(self, "indicator_df", None)
+            if isinstance(idf, dict):
+                intraday = idf.get(index)
+            spot = None
+            if isinstance(ev, dict):
+                spot = ev.get("candle_close")
+            if spot is None:
+                last_spots = getattr(self, "last_spot_price", None)
+                if isinstance(last_spots, dict):
+                    spot = last_spots.get(index)
+            out.update(compute_vwap_proxy(intraday=intraday, spot=spot))
+            wick = None
+            if isinstance(ev, dict) and side:
+                wick = compute_wick_rejection_ratio(
+                    ev.get("candle_open"), ev.get("candle_high"),
+                    ev.get("candle_low"), ev.get("candle_close"), side)
+            out["wick_rejection_ratio"] = wick
+            vol_ratio = None
+            try:
+                if candle_start is not None:
+                    caches = getattr(self, "_fut_vol_cache", None)
+                    cache = (caches.get(index) if isinstance(caches, dict)
+                             else None)
+                    if isinstance(cache, dict):
+                        fetch = getattr(self, "_futures_volume", None)
+                        bar_vol = (fetch(index, candle_start)
+                                   if callable(fetch)
+                                   else cache.get(candle_start))
+                        prior = [v for t, v in sorted(cache.items())
+                                 if t < candle_start]
+                        lookback = int(getattr(
+                            getattr(self, "cfg", None), "volume_lookback", 20))
+                        prior = prior[-lookback:] if lookback > 0 else []
+                        avg_vol = (sum(prior) / len(prior)) if prior else None
+                        vol_ratio = compute_volume_ratio(bar_vol, avg_vol)
+            except Exception:
+                vol_ratio = None
+            out["volume_ratio"] = vol_ratio
+            close_count = None
+            counts = getattr(self, "_breakout_close_count", None)
+            if isinstance(counts, dict):
+                close_count = counts.get(index)
+            retest_seen = None
+            retests = getattr(self, "_breakout_retest_seen", None)
+            if isinstance(retests, dict) and retests.get(index) is not None:
+                retest_seen = bool(retests.get(index))
+            out.update(compute_confirmation_flags(close_count, retest_seen))
             out["soft_alerts"] = ",".join(dict.fromkeys(alerts))
         except Exception as exc:
             logging.debug("Soft signal fields failed for %s: %s", index, exc)
@@ -2633,6 +2737,11 @@ class LivePaperTrader:
                     "option_move_major")
                 row[f"soft_{key}_option_move_reasons"] = pos.get(
                     "option_move_reasons")
+                row[f"soft_{key}_option_pcr_chg"] = pos.get("option_pcr_chg")
+                row[f"soft_{key}_option_gex_chg_cr"] = pos.get(
+                    "option_gex_chg_cr")
+                row[f"soft_{key}_gex_regime"] = classify_gex_regime(
+                    pos.get("gex_proxy_cr"))
                 arb = self.arbitrage_latest.get(index) or {}
                 row[f"soft_{key}_basis_pp"] = arb.get("basis_pp")
                 row[f"soft_{key}_basis_direction"] = arb.get("basis_direction")
@@ -2706,6 +2815,53 @@ class LivePaperTrader:
                 row[f"soft_{key}_is_expiry_day"] = cal.get("is_expiry_day")
                 row[f"soft_{key}_is_monthly_expiry"] = cal.get(
                     "is_monthly_expiry")
+                vix_val = getattr(self, "india_vix", None)
+                row[f"soft_{key}_vix_change_pct"] = compute_vix_change_pct(
+                    vix_val, getattr(self, "vix_prev_close", None))
+                vix1d = compute_vix1d_proxy(
+                    vix_pct=vix_val,
+                    straddle_pct=pos.get("atm_straddle_pct"),
+                    dte_days=pos.get("dte_days"))
+                row[f"soft_{key}_vix1d_proxy"] = vix1d.get("vix1d_proxy")
+                row[f"soft_{key}_vix1d_source"] = vix1d.get("vix1d_source")
+                intraday = None
+                idf = getattr(self, "indicator_df", None)
+                if isinstance(idf, dict):
+                    intraday = idf.get(index)
+                spot = None
+                last_spots = getattr(self, "last_spot_price", None)
+                if isinstance(last_spots, dict):
+                    spot = last_spots.get(index)
+                vwap = compute_vwap_proxy(intraday=intraday, spot=spot)
+                row[f"soft_{key}_spot_vs_vwap_pct"] = vwap.get(
+                    "spot_vs_vwap_pct")
+                row[f"soft_{key}_vwap_side"] = vwap.get("vwap_side")
+                row[f"soft_{key}_vwap_proxy"] = vwap.get("vwap_proxy")
+                row[f"soft_{key}_vwap_proxy_value"] = vwap.get(
+                    "vwap_proxy_value")
+                latest_sig = {}
+                sig_latest = getattr(self, "soft_signal_latest", None)
+                if isinstance(sig_latest, dict):
+                    latest_sig = sig_latest.get(index) or {}
+                row[f"soft_{key}_wick_rejection_ratio"] = latest_sig.get(
+                    "wick_rejection_ratio")
+                row[f"soft_{key}_volume_ratio"] = latest_sig.get("volume_ratio")
+                if "would_pass_second_close" in latest_sig:
+                    row[f"soft_{key}_would_pass_second_close"] = latest_sig.get(
+                        "would_pass_second_close")
+                    row[f"soft_{key}_would_pass_retest"] = latest_sig.get(
+                        "would_pass_retest")
+                else:
+                    counts = getattr(self, "_breakout_close_count", None)
+                    retests = getattr(self, "_breakout_retest_seen", None)
+                    flags = compute_confirmation_flags(
+                        counts.get(index) if isinstance(counts, dict) else None,
+                        (retests.get(index)
+                         if isinstance(retests, dict) else None))
+                    row[f"soft_{key}_would_pass_second_close"] = flags.get(
+                        "would_pass_second_close")
+                    row[f"soft_{key}_would_pass_retest"] = flags.get(
+                        "would_pass_retest")
             impact = self._shadow_hedge_context()
             if impact:
                 for imp_key, imp_val in impact.items():
@@ -5535,7 +5691,16 @@ class LivePaperTrader:
         except Exception as exc:
             logging.debug("Filter evaluation fields failed: %s", exc)
         try:
-            row.update(self._soft_signal_fields(index))
+            soft_fields = self._soft_signal_fields(
+                index, side=signal, ev=ev, candle_start=signal_time)
+            row.update(soft_fields)
+            latest = getattr(self, "soft_signal_latest", None)
+            if isinstance(latest, dict):
+                latest[index] = {
+                    k: soft_fields.get(k) for k in (
+                        "wick_rejection_ratio", "volume_ratio",
+                        "would_pass_second_close", "would_pass_retest")
+                }
         except Exception as exc:
             logging.debug("Soft signal fields failed: %s", exc)
         return row
@@ -5855,6 +6020,12 @@ class LivePaperTrader:
                     i: None for i in self.indices
                 }
                 self.soft_latest = {i: {} for i in self.indices}
+                self.soft_signal_latest = {i: {} for i in self.indices}
+                try:
+                    if self.india_vix is not None:
+                        self.vix_prev_close = float(self.india_vix)
+                except Exception:
+                    pass
                 self.arbitrage_latest = {i: {} for i in self.indices}
                 self.basket_hedge_latest = {i: {} for i in self.indices}
                 self.whiplash_latest = {i: {} for i in self.indices}

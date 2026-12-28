@@ -807,6 +807,172 @@ def compute_option_movement(pos: Optional[dict],
         return {}
 
 
+def classify_gex_regime(gex_proxy_cr) -> str:
+    """Sign-based GEX proxy regime (log-only).
+
+    Returns "positive", "negative" or "neutral" (zero). Returns "" when the
+    proxy is unavailable so missing data is never mistaken for a neutral book.
+    """
+    val = _finite_float(gex_proxy_cr)
+    if val is None:
+        return ""
+    if val > 0:
+        return "positive"
+    if val < 0:
+        return "negative"
+    return "neutral"
+
+
+def compute_vix_change_pct(vix_pct=None, prev_close=None) -> Optional[float]:
+    """India VIX percent change vs the previous session close (log-only)."""
+    vix = _finite_float(vix_pct)
+    prev = _finite_float(prev_close)
+    if vix is None or prev is None or prev <= 0:
+        return None
+    pct = (vix - prev) / prev * 100.0
+    return round(pct, 3) if math.isfinite(pct) else None
+
+
+def compute_vix1d_proxy(vix_pct=None, straddle_pct=None,
+                        dte_days=None) -> dict:
+    """Daily expected-move proxy from ATM straddle or VIX / sqrt(252).
+
+    Prefers the ATM straddle percentage (divided by sqrt(max(dte, 1)) so a
+    multi-day expiry is scaled to a one-day move); falls back to
+    India VIX / sqrt(252). Log-only and fail-open.
+    """
+    straddle = _finite_float(straddle_pct)
+    if straddle is not None and straddle > 0:
+        dte = _finite_float(dte_days)
+        if dte is not None and dte > 1.0:
+            value = straddle / math.sqrt(dte)
+            source = "atm_straddle_daily_scaled"
+        else:
+            value = straddle
+            source = "atm_straddle_daily"
+        if math.isfinite(value) and value > 0:
+            return {"vix1d_proxy": round(value, 3),
+                    "vix1d_source": source}
+    vix = _finite_float(vix_pct)
+    if vix is not None and vix > 0:
+        value = vix / math.sqrt(252.0)
+        if math.isfinite(value) and value > 0:
+            return {"vix1d_proxy": round(value, 3),
+                    "vix1d_source": "vix_sqrt252"}
+    return {"vix1d_proxy": None, "vix1d_source": ""}
+
+
+def compute_vwap_proxy(intraday=None, spot=None) -> dict:
+    """Session TWAP proxy from the bot's 15-minute index candles (log-only).
+
+    Kite spot-index candles carry no volume, so this is a clearly labelled
+    time-weighted average price (typical price = (H+L+C)/3 across today's
+    bars), not a true volume-weighted futures VWAP. Returns the distance of
+    `spot` from the proxy, the side label and the proxy value. Fail-open:
+    missing/empty inputs return None/empty fields.
+    """
+    out = {"spot_vs_vwap_pct": None, "vwap_side": "", "vwap_proxy": "",
+           "vwap_proxy_value": None}
+    try:
+        if intraday is None or getattr(intraday, "empty", True):
+            return out
+        if not {"high", "low", "close"}.issubset(set(intraday.columns)):
+            return out
+        idx = pd.to_datetime(intraday.index, errors="coerce")
+        if len(idx) == 0 or pd.isna(idx[-1]):
+            return out
+        last_day = idx[-1].date()
+        mask = np.array([not pd.isna(ts) and ts.date() == last_day
+                         for ts in idx])
+        day = intraday.iloc[np.flatnonzero(mask)]
+        if day.empty:
+            return out
+        highs = pd.to_numeric(day["high"], errors="coerce")
+        lows = pd.to_numeric(day["low"], errors="coerce")
+        closes = pd.to_numeric(day["close"], errors="coerce")
+        typical = ((highs + lows + closes) / 3.0).dropna()
+        if typical.empty:
+            return out
+        twap = float(typical.mean())
+        if not math.isfinite(twap) or twap <= 0:
+            return out
+        ref = _finite_float(spot)
+        if ref is None or ref <= 0:
+            valid_closes = closes.dropna()
+            ref = (float(valid_closes.iloc[-1])
+                   if not valid_closes.empty else None)
+        if ref is None or ref <= 0:
+            return out
+        pct = (ref - twap) / twap * 100.0
+        if not math.isfinite(pct):
+            return out
+        out.update({
+            "spot_vs_vwap_pct": round(pct, 4),
+            "vwap_side": ("above" if pct > 0
+                          else "below" if pct < 0 else "at"),
+            "vwap_proxy": "spot_twap_15m_session",
+            "vwap_proxy_value": round(twap, 2),
+        })
+    except Exception:
+        pass
+    return out
+
+
+def compute_wick_rejection_ratio(open_px, high, low, close,
+                                 side: str) -> Optional[float]:
+    """Adverse-wick share of the signal candle range (log-only).
+
+    For LONG breakouts this is the upper shadow (high - body top) / range; for
+    SHORT breakouts it is the lower shadow (body bottom - low) / range. A
+    higher value means more of the candle was given back as a wick against the
+    breakout direction. Fail-open: None on missing or zero-range candles.
+    """
+    o = _finite_float(open_px)
+    h = _finite_float(high)
+    l = _finite_float(low)
+    c = _finite_float(close)
+    if o is None or h is None or l is None or c is None:
+        return None
+    rng = h - l
+    if rng <= 0:
+        return None
+    side_u = str(side or "").upper()
+    if side_u == "LONG":
+        wick = h - max(o, c)
+    elif side_u == "SHORT":
+        wick = min(o, c) - l
+    else:
+        return None
+    ratio = max(0.0, min(1.0, wick / rng))
+    return round(ratio, 4)
+
+
+def compute_volume_ratio(bar_volume, avg_volume) -> Optional[float]:
+    """Signal-bar volume divided by the prior-bar average (log-only)."""
+    bar = _finite_float(bar_volume)
+    avg = _finite_float(avg_volume)
+    if bar is None or avg is None or avg <= 0:
+        return None
+    ratio = bar / avg
+    return round(ratio, 4) if math.isfinite(ratio) else None
+
+
+def compute_confirmation_flags(close_count=None,
+                               retest_seen=None) -> dict:
+    """Counterfactual entry-confirmation pass flags (log-only)."""
+    second = None
+    try:
+        if close_count is not None and math.isfinite(float(close_count)):
+            second = float(close_count) >= 2.0
+    except (TypeError, ValueError):
+        second = None
+    retest = bool(retest_seen) if retest_seen is not None else None
+    return {
+        "would_pass_second_close": second,
+        "would_pass_retest": retest,
+    }
+
+
 def compute_basis_arbitrage(
     index: str,
     snap: Optional[dict],
