@@ -15,6 +15,11 @@
 #          BANKNIFTY constituent breadth and top FF-weighted contributors from
 #          the live Kite quote session, log-only). Uses the third Kite
 #          WebSocket (limit 3).
+#          expD is also the test arm for --body-min-adaptive: body_filter's
+#          threshold is adjusted per signal from whiplash_level (-0.2 LOW,
+#          +0.2 ELEVATED/HIGH), realized_vs_implied_ratio (-0.2 when > 1.0)
+#          and |breadth_gap_pct| (+0.2 when >= 10pp), clamped 0.2-1.4x.
+#          expC (0.6 static) and expE (1.0 static) stay as controls.
 #   expE = standalone expD clone in live_kite_api_paper_trading_expE.py,
 #          taking expB's 09:01 slot alongside expC and expD. Runs the
 #          --late-entry-ab-test A/B test (per-day BLOCK/NO_BLOCK on the 14:00
@@ -130,7 +135,7 @@ show_status() {
 case "$MODE" in
     on)
         write_unit expC "$BASE/live_paper_trade_log_expC.csv" "$BASE/live_paper_trader_expC.log" 0.6 0.10 0.30 "--soft-observability"
-        write_unit expD "$BASE/live_paper_trade_log_expD.csv" "$BASE/live_paper_trader_expD.log" 1.0 0.08 0.30 "--adx-heavy 45 --shadow-tracking --global-index-trend --constituent-impact --soft-observability --volume-confirm-mult 1.0 --volume-lookback 20 --mc-reentry-exit --mc-confirm-samples 2 --stagnation-stop --stagnation-minutes 45 --stagnation-mult-r 1.0"
+        write_unit expD "$BASE/live_paper_trade_log_expD.csv" "$BASE/live_paper_trader_expD.log" 1.0 0.08 0.30 "--adx-heavy 45 --shadow-tracking --global-index-trend --constituent-impact --soft-observability --volume-confirm-mult 1.0 --volume-lookback 20 --mc-reentry-exit --mc-confirm-samples 2 --stagnation-stop --stagnation-minutes 45 --stagnation-mult-r 1.0 --body-min-adaptive"
         write_unit expE "$BASE/live_paper_trade_log_expE.csv" "$BASE/live_paper_trader_expE.log" 1.0 0.08 0.30 "--adx-heavy 45 --shadow-tracking --global-index-trend --constituent-impact --constituent-breakout-monitor --volume-confirm-mult 1.0 --volume-lookback 20 --mc-reentry-exit --mc-confirm-samples 2 --stagnation-stop --stagnation-minutes 45 --stagnation-mult-r 1.0 --late-entry-ab-test --stop-mode spot_atr --stop-atr-mult 1.0 --entry-confirmation none" "$BOT_E"
         write_timer expE 09:01:00
         # expC starts 60s after expE and expD 60s after expC: Kite's

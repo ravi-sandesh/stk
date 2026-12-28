@@ -493,6 +493,20 @@ class StrategyConfig:
     # See analyze_body_time4.py.
     min_breakout_body_mult: float = 0.6
 
+    # Experimental regime-aware breakout body threshold (expD test arm).
+    # When enabled, min_breakout_body_mult is adjusted per signal from the
+    # soft regime inputs already computed at candle close:
+    #   -step when whiplash_level == LOW
+    #   -step when realized_vs_implied_ratio > 1.0
+    #   +step when whiplash_level in (ELEVATED, HIGH)
+    #   +step when |breadth_gap_pct| >= 10
+    # Missing inputs leave the base threshold unchanged (fail-open to base).
+    # The effective threshold and adjustments are logged to signals.csv.
+    body_min_adaptive: bool = False
+    body_min_adj_step: float = 0.2
+    body_min_min: float = 0.2
+    body_min_max: float = 1.4
+
     # Volume confirmation: require the breakout candle's volume to be at least
     # `volume_confirm_mult` x the prior `volume_lookback`-bar average volume.
     # The spot index publishes volume=0 on Kite, so the rule uses the front-month
@@ -845,6 +859,53 @@ def breakout_body_ratio(curr: pd.Series) -> float:
     if avg8 <= 0:
         return float("nan")
     return float(body) / avg8
+
+
+def adaptive_body_threshold(base: float, *, whiplash_level=None,
+                            realized_vs_implied=None, breadth_gap_pct=None,
+                            step: float = 0.2, min_mult: float = 0.2,
+                            max_mult: float = 1.4) -> Tuple[float, list]:
+    """Regime-aware breakout-body threshold for the experimental arm.
+
+    Pure and fail-open to `base`: an adjustment is applied only when its
+    regime input is present. Returns (effective_multiplier, reasons) where
+    `reasons` are short strings logged for offline evaluation.
+    """
+    try:
+        base_f = float(base)
+    except (TypeError, ValueError):
+        return 0.0, []
+    if not np.isfinite(base_f) or base_f <= 0:
+        return 0.0, []
+
+    eff = base_f
+    reasons = []
+    lvl = str(whiplash_level or "").strip().upper()
+    if lvl == "LOW":
+        eff -= step
+        reasons.append(f"whiplash_LOW({-step:+.2f})")
+    elif lvl in ("ELEVATED", "HIGH"):
+        eff += step
+        reasons.append(f"whiplash_{lvl}({step:+.2f})")
+
+    try:
+        rvi = float(realized_vs_implied)
+    except (TypeError, ValueError):
+        rvi = None
+    if rvi is not None and np.isfinite(rvi) and rvi > 1.0:
+        eff -= step
+        reasons.append(f"realized_gt_implied({-step:+.2f})")
+
+    try:
+        gap = float(breadth_gap_pct)
+    except (TypeError, ValueError):
+        gap = None
+    if gap is not None and np.isfinite(gap) and abs(gap) >= 10.0:
+        eff += step
+        reasons.append(f"breadth_gap{abs(gap):.1f}pp({step:+.2f})")
+
+    eff = max(float(min_mult), min(float(max_mult), round(eff, 4)))
+    return eff, reasons
 
 
 def strike_step_for(index: str) -> int:
@@ -2192,6 +2253,30 @@ class LivePaperTrader:
             logging.info("[DBG] %s signal | none - %s", index,
                          explain_no_signal(curr, prev))
 
+    def _effective_body_mult(self, index: str) -> Tuple[float, list]:
+        """Effective breakout-body threshold for `index` at the current bar.
+
+        Returns (base, []) unless --body-min-adaptive is enabled, in which
+        case the soft regime snapshot refreshed by _record_soft_candle on this
+        bar adjusts the threshold. Fail-open to the base threshold when any
+        soft input is missing.
+        """
+        base = float(self.cfg.min_breakout_body_mult)
+        if not getattr(self.cfg, "body_min_adaptive", False):
+            return base, []
+        whip = self.whiplash_latest.get(index) or {}
+        arb = self.arbitrage_latest.get(index) or {}
+        snap = self.constituent_impact_snapshots.get(index) or {}
+        return adaptive_body_threshold(
+            base,
+            whiplash_level=whip.get("whiplash_level"),
+            realized_vs_implied=arb.get("realized_vs_implied_ratio"),
+            breadth_gap_pct=snap.get("breadth_gap_pct"),
+            step=float(getattr(self.cfg, "body_min_adj_step", 0.2)),
+            min_mult=float(getattr(self.cfg, "body_min_min", 0.2)),
+            max_mult=float(getattr(self.cfg, "body_min_max", 1.4)),
+        )
+
     def _on_candle_close(self, candle: dict, index: str) -> None:
         # The decision for this bar must be taken on the bar the exchange
         # published: the close we have is the last tick before the boundary,
@@ -2325,6 +2410,15 @@ class LivePaperTrader:
             # invisible (survivorship bias in the skip analysis).
             body_ratio = breakout_body_ratio(curr)
             ev = self._signal_evidence(curr, index, body_ratio)
+            body_mult, body_adj = self._effective_body_mult(index)
+            if getattr(self.cfg, "body_min_adaptive", False):
+                body_base = float(self.cfg.min_breakout_body_mult)
+                ev.update({
+                    "body_min_base": body_base,
+                    "body_min_eff": body_mult,
+                    "body_min_delta": round(body_mult - body_base, 4),
+                    "body_min_adjust": ";".join(body_adj) if body_adj else "none",
+                })
             sig_base = self._signal_row_base(index, signal, opt_type,
                                              candle_start, body_ratio, ev)
 
@@ -2378,13 +2472,19 @@ class LivePaperTrader:
             # Entry filter: a weak breakout candle (body < N x avg8) tends to
             # fail. NaN (missing average) is treated as a failure, like the
             # measured backtest, so the bot never trades an unmeasured signal.
-            body_mult = self.cfg.min_breakout_body_mult
+            # body_mult is either the static config value or the adaptive
+            # regime threshold computed above for the experimental arm.
             if body_mult > 0 and not (body_ratio >= body_mult):
+                adj_txt = ""
+                if getattr(self.cfg, "body_min_adaptive", False):
+                    adj_txt = (f" [adaptive base "
+                               f"{float(self.cfg.min_breakout_body_mult):.2f}, "
+                               f"{ev.get('body_min_adjust', 'none')}]")
                 logging.info("[SKIP] %s %s %s signal at %s ignored: breakout body "
-                             "%s < %.2fx avg8 (weak breakout candle).",
+                             "%s < %.2fx avg8 (weak breakout candle).%s",
                              index, signal, opt_type, close_time,
                              f"{body_ratio:.2f}x" if np.isfinite(body_ratio) else "n/a",
-                             body_mult)
+                             body_mult, adj_txt)
                 self._append_signal_row("SKIPPED", skip_reason="body_filter",
                                         **sig_base)
                 return
@@ -4517,6 +4617,11 @@ class LivePaperTrader:
             "event_day": self.cfg.event_day,
             "event_label": self.cfg.event_label,
         }
+        if ev.get("body_min_eff") is not None:
+            row["body_min_base"] = ev.get("body_min_base")
+            row["body_min_eff"] = ev.get("body_min_eff")
+            row["body_min_delta"] = ev.get("body_min_delta")
+            row["body_min_adjust"] = ev.get("body_min_adjust")
         try:
             soft_fields = self._soft_signal_fields(
                 index, side=signal, ev=ev, candle_start=signal_time)
@@ -6819,6 +6924,11 @@ def main() -> int:
                         help="skip breakouts whose body is below this multiple of the "
                              "8-bar average body (default: KITE_BODY_MIN or 0.6; "
                              "0 disables the filter)")
+    parser.add_argument("--body-min-adaptive", action="store_true",
+                        help="experimental: adjust --body-min per signal from soft "
+                             "regime inputs (whiplash level, realized/implied, "
+                             "breadth gap); effective threshold is logged to "
+                             "signals.csv (default: KITE_BODY_MIN_ADAPTIVE or off)")
     parser.add_argument("--volume-confirm-mult", type=float, default=None,
                         help="require the breakout candle's volume to be at least this "
                              "multiple of the prior N-bar average volume (default: "
@@ -6972,6 +7082,8 @@ def main() -> int:
                else _env_int("KITE_MIN_DTE", 3))
     body_min = (args.body_min if args.body_min is not None
                 else _env_float("KITE_BODY_MIN", 0.6))
+    body_min_adaptive = bool(args.body_min_adaptive
+                             or _env_flag("KITE_BODY_MIN_ADAPTIVE"))
     volume_confirm_mult = (args.volume_confirm_mult if args.volume_confirm_mult is not None
                            else _env_float("KITE_VOLUME_CONFIRM_MULT", 0.0))
     volume_lookback = (args.volume_lookback if args.volume_lookback is not None
@@ -7099,6 +7211,7 @@ def main() -> int:
                          min_premium_atr_mult=min_premium_atr,
                          min_days_to_expiry=min_dte,
                          min_breakout_body_mult=body_min,
+                         body_min_adaptive=body_min_adaptive,
                          volume_confirm_mult=volume_confirm_mult,
                          volume_lookback=volume_lookback,
                          mc_reentry_exit=mc_reentry_exit,
@@ -7171,6 +7284,9 @@ def main() -> int:
                if cfg.min_days_to_expiry else "nearest expiry")
     body_txt = (f"body >= {cfg.min_breakout_body_mult:.2f}x avg8"
                 if cfg.min_breakout_body_mult else "body off")
+    if cfg.min_breakout_body_mult and getattr(cfg, "body_min_adaptive", False):
+        body_txt += (f" [adaptive {cfg.body_min_min:.2f}-{cfg.body_min_max:.2f}x, "
+                     f"step {cfg.body_min_adj_step:.2f}]")
     adx_txt = (f"ADX > {cfg.adx_heavy:.0f} -> PAPER, LIVE below "
                f"{cfg.adx_calm:.0f}")
     late_txt = (f"no entries closing >= {cfg.late_entry_block_from:%H:%M}"

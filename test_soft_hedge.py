@@ -826,6 +826,52 @@ def test_base_option_positioning_port():
           str(second))
 
 
+def test_adaptive_body_threshold():
+    mod = _load_soft_test_module(
+        "base_adaptive_body_test", "live_kite_api_paper_trading.py")
+    fn = mod.adaptive_body_threshold
+    eff, reasons = fn(1.0)
+    check("adaptive body no inputs = base", eff == 1.0 and reasons == [])
+    eff, reasons = fn(1.0, whiplash_level="LOW")
+    check("adaptive body LOW lowers by step", eff == 0.8,
+          str((eff, reasons)))
+    eff, reasons = fn(1.0, whiplash_level="ELEVATED")
+    check("adaptive body ELEVATED raises by step", eff == 1.2,
+          str((eff, reasons)))
+    eff, reasons = fn(1.0, whiplash_level="HIGH", realized_vs_implied=1.2,
+                      breadth_gap_pct=-10.5)
+    check("adaptive body HIGH + realized>1 + gap>=10",
+          eff == 1.2 and len(reasons) == 3, str((eff, reasons)))
+    eff, reasons = fn(1.0, whiplash_level="LOW", realized_vs_implied=1.5,
+                      breadth_gap_pct=-3.0)
+    check("adaptive body LOW + realized>1 lowers to 0.6", eff == 0.6,
+          str((eff, reasons)))
+    eff, reasons = fn(1.0, whiplash_level="ELEVATED", breadth_gap_pct=12.0)
+    check("adaptive body clamp max 1.4", eff == 1.4, str((eff, reasons)))
+    eff, reasons = fn(0.4, whiplash_level="LOW", realized_vs_implied=2.0)
+    check("adaptive body clamp min 0.2", eff == 0.2, str((eff, reasons)))
+    eff, reasons = fn(0.0, whiplash_level="ELEVATED")
+    check("adaptive body off stays off", eff == 0.0 and reasons == [])
+
+    class _Dummy:
+        pass
+
+    d = _Dummy()
+    d.cfg = mod.StrategyConfig(soft_observability=True,
+                               min_breakout_body_mult=1.0,
+                               body_min_adaptive=True)
+    d.whiplash_latest = {"NIFTY": {"whiplash_level": "ELEVATED"}}
+    d.arbitrage_latest = {"NIFTY": {"realized_vs_implied_ratio": 0.3}}
+    d.constituent_impact_snapshots = {"NIFTY": {"breadth_gap_pct": 9.3}}
+    eff, reasons = mod.LivePaperTrader._effective_body_mult(d, "NIFTY")
+    check("adaptive body method reads live regime fields",
+          eff == 1.2 and "whiplash_ELEVATED(+0.20)" in reasons,
+          str((eff, reasons)))
+    d.cfg.body_min_adaptive = False
+    eff, reasons = mod.LivePaperTrader._effective_body_mult(d, "NIFTY")
+    check("adaptive body disabled returns base", eff == 1.0 and reasons == [])
+
+
 def main():
     test_option_movement_and_flow()
     test_basis_arbitrage()
@@ -838,6 +884,7 @@ def main():
     test_reviewed_soft_signal_helpers()
     test_reviewed_soft_fields_on_both_bots()
     test_base_option_positioning_port()
+    test_adaptive_body_threshold()
     if FAILS:
         print(f"\n{len(FAILS)} FAILED: {FAILS}")
         return 1

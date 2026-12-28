@@ -461,7 +461,7 @@ _SIGNAL_COMMENTS = {
 }
 
 _HARD_FILTER_COMMENTS = {
-    "body_filter": "Breakout body vs avg8 range; weak candles skipped",
+    "body_filter": "Breakout body vs avg8; expD adaptive 0.2-1.4x by regime, expC 0.6x/expE 1.0x static",
     "premium_atr": "Premium must be >= 2.5x ATR(14)",
     "volume_filter": "Bar volume must be >= 1.0x avg20",
     "late_entry": "No entries at/after 14:00 IST",
