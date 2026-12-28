@@ -7190,7 +7190,7 @@ def main() -> int:
         active_indices.append("SENSEX")
     logging.info("Indices: %s", ", ".join(active_indices))
     logging.info("Entry rules: risk %s (%.2f%% of capital) | premium gate %s | "
-                 "%s | %s | %s | %s | %s | scale lock %s | expiry %s | stop -%.0f%% / target +%.0f%%",
+                 "%s | %s | %s | %s | scale lock %s | expiry %s | stop -%.0f%% / target +%.0f%%",
                  risk_txt,
                  cfg.max_risk_per_trade / cfg.initial_capital * 100,
                  gate_txt, body_txt, adx_txt, late_txt, shadow_txt, lock_txt, dte_txt,

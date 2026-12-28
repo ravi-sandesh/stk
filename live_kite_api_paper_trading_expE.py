@@ -7191,6 +7191,10 @@ def main() -> int:
     parser.add_argument("--stop-atr-mult", type=float, default=None,
                         help="ATR multiplier for stop_mode=spot_atr "
                              "(default: KITE_STOP_ATR_MULT or 1.0)")
+    parser.add_argument("--stop-mc-buffer-pct", type=float, default=None,
+                        help="buffer beyond the mother-candle level for "
+                             "stop_mode=spot_mc, as %% of spot "
+                             "(default: KITE_STOP_MC_BUFFER_PCT or 0.0)")
     parser.add_argument("--entry-confirmation", type=str, default=None,
                         help="entry confirmation: none (enter on first close), "
                              "second_close (require 2nd consecutive close beyond "
@@ -7381,6 +7385,9 @@ def main() -> int:
                  else _env_str("KITE_STOP_MODE", "spot_atr"))
     stop_atr_mult = (args.stop_atr_mult if args.stop_atr_mult is not None
                      else _env_float("KITE_STOP_ATR_MULT", 1.0))
+    stop_mc_buffer_pct = (args.stop_mc_buffer_pct
+                          if args.stop_mc_buffer_pct is not None
+                          else _env_float("KITE_STOP_MC_BUFFER_PCT", 0.0))
     entry_confirmation = (args.entry_confirmation if args.entry_confirmation is not None
                           else _env_str("KITE_ENTRY_CONFIRMATION", "none"))
     min_premium_atr = (args.min_premium_atr if args.min_premium_atr is not None
@@ -7444,6 +7451,8 @@ def main() -> int:
                         ("trail-giveback", trail_giveback),
                         ("slippage", slippage), ("sl-pct", sl_pct),
                         ("target-pct", target_pct),
+                        ("stop-atr-mult", stop_atr_mult),
+                        ("stop-mc-buffer-pct", stop_mc_buffer_pct),
                         ("min-premium-atr", min_premium_atr),
                         ("body-min", body_min), ("adx-heavy", adx_heavy),
                         ("adx-calm", adx_calm), ("scale-lock-pct", scale_lock),
@@ -7476,6 +7485,8 @@ def main() -> int:
         parser.error("--stop-mode must be premium_pct, spot_atr, or spot_mc")
     if stop_atr_mult <= 0:
         parser.error("--stop-atr-mult must be greater than zero")
+    if stop_mc_buffer_pct < 0:
+        parser.error("--stop-mc-buffer-pct cannot be negative")
     if entry_confirmation not in ("none", "second_close", "retest"):
         parser.error("--entry-confirmation must be none, second_close, or retest")
     if target_pct <= 0:
@@ -7642,7 +7653,7 @@ def main() -> int:
         active_indices.append("SENSEX")
     logging.info("Indices: %s", ", ".join(active_indices))
     logging.info("Entry rules: risk %s (%.2f%% of capital) | premium gate %s | "
-                 "%s | %s | %s | %s | %s | scale lock %s | expiry %s | stop %s / target +%.0f%%",
+                 "%s | %s | %s | %s | scale lock %s | expiry %s | stop %s / target +%.0f%%",
                  risk_txt,
                  cfg.max_risk_per_trade / cfg.initial_capital * 100,
                  gate_txt, body_txt, adx_txt, late_txt, shadow_txt, lock_txt, dte_txt,
