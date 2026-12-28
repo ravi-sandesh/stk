@@ -678,11 +678,11 @@ def score_hard_signals_daily(target_date: date) -> dict:
     """Score hard entry filters vs trade outcomes.
 
     Hard filters are AND-gated entry gates, not directional signals.
-    * Skipped trades: counterfactual unknown — reported as 'blocked' count
-      only, not scored (accuracy n/a, score 0).
-    * Traded trades: all passed every hard filter, so no single filter can
-      be credited or blamed for the outcome. Reported collectively in the
-      insights text, not per-filter.
+    * Blocked trades: counterfactual P&L unknown unless the same signal
+      was taken in another experiment — then we know the real outcome
+      and can attribute real P&L saved/lost to the hard filter.
+    * Traded trades: all passed every hard filter, so no single filter
+      can be credited or blamed for the outcome.
 
     All entries tagged type="hard".
     """
@@ -690,21 +690,69 @@ def score_hard_signals_daily(target_date: date) -> dict:
     hard_filters = ["body_filter", "premium_atr", "volume_filter", "late_entry",
                     "paper_mode", "position_open", "daily_loss", "window"]
 
+    # ------------------------------------------------------------------
+    # Step 1: Collect all TRADED trades across experiments for this date,
+    # keyed by (signal_time, index, side) so we can look up outcomes for
+    # cross-experiment impact attribution.
+    # ------------------------------------------------------------------
+    traded_lookup = {}  # (signal_time, index, side) -> net_pnl
+    for tag in EXPERIMENTS:
+        sig_path = BASE / f"live_paper_trade_log_{tag}_signals.csv"
+        trd_path = BASE / f"live_paper_trade_log_{tag}.csv"
+        sig = _read_csv(sig_path)
+        trd = _read_csv(trd_path)
+        if sig is None or sig.empty or trd is None or trd.empty:
+            continue
+        sig = sig.copy()
+        trd = trd.copy()
+        if "signal_time" in sig.columns:
+            sig["signal_time"] = pd.to_datetime(sig["signal_time"], errors="coerce")
+            sig = sig[sig["signal_time"].dt.date == target_date]
+        if "entry_time" in trd.columns:
+            trd["entry_time"] = pd.to_datetime(trd["entry_time"], errors="coerce")
+            trd = trd[trd["entry_time"].dt.date == target_date]
+        if "signal_id" not in sig.columns or "signal_id" not in trd.columns:
+            continue
+        if "decision" not in sig.columns:
+            continue
+        traded = sig[sig["decision"] == "TRADED"]
+        if traded.empty:
+            continue
+        merged = traded.merge(
+            trd[["signal_id", "net_pnl"]], on="signal_id", how="inner",
+            suffixes=("", "_trade")
+        )
+        for _, row in merged.iterrows():
+            key = (
+                row["signal_time"].strftime("%Y-%m-%d %H:%M:%S")
+                if pd.notna(row.get("signal_time")) else "",
+                str(row.get("index", "")),
+                str(row.get("side", "")),
+            )
+            pnl = row.get("net_pnl")
+            try:
+                pnl = float(pnl) if pd.notna(pnl) else 0.0
+            except (TypeError, ValueError):
+                pnl = 0.0
+            traded_lookup[key] = pnl
+
+    # ------------------------------------------------------------------
+    # Step 2: For each blocked trade, check if the same signal was taken
+    # in another experiment — if so, the hard filter's real impact is the
+    # P&L that was avoided (or missed) by not taking it.
+    # ------------------------------------------------------------------
     for tag in EXPERIMENTS:
         sig_path = BASE / f"live_paper_trade_log_{tag}_signals.csv"
         sig = _read_csv(sig_path)
         if sig is None or sig.empty:
             continue
-
         sig = sig.copy()
         if "signal_time" in sig.columns:
             sig["signal_time"] = pd.to_datetime(sig["signal_time"], errors="coerce")
             sig = sig[sig["signal_time"].dt.date == target_date]
-
         if "decision" not in sig.columns:
             continue
 
-        # Count skips per hard filter reason (informational, not scored)
         skipped = sig[sig["decision"] == "SKIPPED"]
         for _, row in skipped.iterrows():
             reason = row.get("skip_reason")
@@ -712,18 +760,57 @@ def score_hard_signals_daily(target_date: date) -> dict:
                 continue
             key = f"hard:{reason}"
             if key not in scoring:
-                scoring[key] = {"type": "hard", "signal": reason, "calls": 0,
-                                "correct": 0, "incorrect": 0, "neutral": 0,
-                                "blocked": 0}
+                scoring[key] = {
+                    "type": "hard", "signal": reason, "calls": 0,
+                    "correct": 0, "incorrect": 0, "neutral": 0,
+                    "blocked": 0, "real_saved": 0.0, "real_missed": 0.0,
+                    "n_real_losers": 0, "n_real_winners": 0,
+                }
             scoring[key]["blocked"] += 1
 
-    # Hard filters are not directionally scorable (counterfactual unknown
-    # for blocks; AND-gated for trades). Accuracy and score remain n/a/0.
+            # Cross-experiment lookup: same signal_time + index + side
+            st = row.get("signal_time")
+            idx = row.get("index")
+            side = row.get("side")
+            lookup_key = (
+                st.strftime("%Y-%m-%d %H:%M:%S") if pd.notna(st) else "",
+                str(idx), str(side),
+            )
+            other_pnl = traded_lookup.get(lookup_key)
+            if other_pnl is not None:
+                if other_pnl < 0:
+                    # Blocked a losing trade — hard filter saved money
+                    scoring[key]["real_saved"] += abs(other_pnl)
+                    scoring[key]["n_real_losers"] += 1
+                elif other_pnl > 0:
+                    # Blocked a winning trade — hard filter missed profit
+                    scoring[key]["real_missed"] += other_pnl
+                    scoring[key]["n_real_winners"] += 1
+
+    # ------------------------------------------------------------------
+    # Step 3: Finalize scoring entries.
+    # ------------------------------------------------------------------
     for key, v in scoring.items():
         v["accuracy"] = None
         v["score"] = 0
-        v["impact"] = f"Real: blocked {v['blocked']} trade(s); counterfactual P&L unknown"
-        v["impact_value"] = 0.0
+        saved = v["real_saved"]
+        missed = v["real_missed"]
+        net = saved - missed
+        n_l = v["n_real_losers"]
+        n_w = v["n_real_winners"]
+        if n_l or n_w:
+            impact_str = (
+                f"Real: blocked {v['blocked']} trade(s); cross-experiment "
+                f"outcome: saved Rs.{saved:,.0f} on {n_l} loser(s), "
+                f"missed Rs.{missed:,.0f} on {n_w} winner(s), net Rs.{net:+,.0f}"
+            )
+        else:
+            impact_str = (
+                f"Real: blocked {v['blocked']} trade(s); no cross-experiment "
+                f"trade taken — counterfactual P&L unknown"
+            )
+        v["impact"] = impact_str
+        v["impact_value"] = net
         v["comments"] = _HARD_FILTER_COMMENTS.get(v["signal"], "")
 
     return scoring
@@ -757,8 +844,9 @@ def _print_signal_scoring(scoring: dict, line) -> None:
     line("  * Soft signals: bearish read on DOWN/FLAT outcome = correct; bullish read on UP = correct;")
     line("    neutral reads are not counted. Score = correct - incorrect.")
     line("    Virtual impact = P&L that would have been saved/missed if the signal had blocked entry.")
-    line("  * Hard filters: entry gates (AND-gated). 'Blocked' = trades skipped by this filter")
-    line("    (counterfactual P&L unknown, not scored). Real impact = trades blocked today.")
+    line("  * Hard filters: entry gates (AND-gated). 'Blocked' = trades skipped by this filter.")
+    line("    Real impact = cross-experiment P&L avoided/missed when the same signal was taken")
+    line("    in another experiment (e.g. expC took a BANKNIFTY trade expD blocked on body_filter).")
     line("  Single-day sample, not statistically validated.")
     line("")
 
