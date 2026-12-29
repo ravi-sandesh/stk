@@ -147,11 +147,15 @@ def arm_daily(trade_csv: Path, signal_csv: Path, daily_csv: Path, tag: str,
 
     daily = _read_csv(daily_csv)
     if daily is not None and not daily.empty:
-        row = daily.iloc[-1]
-        result["day_start_capital"] = _safe_num(row.get("balance"))
-        result["day_end_capital"] = _safe_num(row.get("end_capital"))
-        result["day_pnl"] = _safe_num(row.get("day_pnl"))
-        result["halted"] = bool(row.get("halted", False))
+        d = daily.copy()
+        if "day" in d.columns:
+            d = d[d["day"].astype(str) == target_date.isoformat()]
+        if not d.empty:
+            row = d.iloc[-1]
+            result["day_start_capital"] = _safe_num(row.get("balance"))
+            result["day_end_capital"] = _safe_num(row.get("end_capital"))
+            result["day_pnl"] = _safe_num(row.get("day_pnl"))
+            result["halted"] = bool(row.get("halted", False))
 
     return result
 

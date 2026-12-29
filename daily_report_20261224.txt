@@ -1,0 +1,255 @@
+========================================================================
+MOTHER CANDLE PAPER TRADING - DAILY REPORT
+Date: 2026-12-24 (Thursday)
+Experiments: expC, expD, expE
+========================================================================
+
+------------------------------------------------------------------------
+1. PER-EXPERIMENT SUMMARY
+------------------------------------------------------------------------
+  expC:
+    Trades: 2  |  Wins: 1  Losses: 1
+    Net P&L: +19,730.05  |  Gross: +20,404.75  |  Fees: +674.70
+    Win rate: 50.0%  |  Avg R: +1.18R  |  PF: 3.26
+    Avg win: +3.39R  |  Avg loss: -1.04R  |  Max win: +3.39R  |  Max loss: -1.04R
+    Exit reasons: {'target met at Rs.154.25 after scaling': 1, 'stop-loss hit at Rs.372.74': 1}
+    Signals: 2 (traded 2, skipped 0, aborted 0)
+    Day P&L (daily.csv): +19,730.05  |  End capital: +515,826.57  |  Halted: False
+
+  expD:
+    Trades: 0  |  Wins: 0  Losses: 0
+    Net P&L: +0.00  |  Gross: +0.00  |  Fees: +0.00
+    Win rate: n/a  |  Avg R: n/a  |  PF: n/a
+    Signals: 2 (traded 0, skipped 2, aborted 0)
+      Skip reasons: {'body_filter': 1, 'volume_filter': 1}
+    Day P&L (daily.csv): +0.00  |  End capital: +469,826.61  |  Halted: False
+
+  expE:
+    Trades: 0  |  Wins: 0  Losses: 0
+    Net P&L: +0.00  |  Gross: +0.00  |  Fees: +0.00
+    Win rate: n/a  |  Avg R: n/a  |  PF: n/a
+    Signals: 2 (traded 0, skipped 2, aborted 0)
+      Skip reasons: {'body_filter': 1, 'volume_filter': 1}
+    Day P&L (daily.csv): +0.00  |  End capital: +489,991.49  |  Halted: False
+
+------------------------------------------------------------------------
+2. CROSS-EXPERIMENT COMPARISON
+------------------------------------------------------------------------
+  Trades:     expC=2  |  expD=0  |  expE=0
+  Net P&L:    expC=+19,730.05  |  expD=+0.00  |  expE=+0.00
+  Win rate:   expC=50.0%  |  expD=n/a  |  expE=n/a
+  Avg R:      expC=+1.18R  |  expD=n/a  |  expE=n/a
+
+  Best P&L:   expC (+19,730.05)
+  Worst P&L:  expD (+0.00)
+
+------------------------------------------------------------------------
+3. EXPE SOFT SIGNAL ANALYSIS (log-only observability)
+------------------------------------------------------------------------
+  Signals with soft fields: 2
+  Trades matched to soft fields: 0
+  Soft feature coverage (non-null count):
+    adx: 2
+    arb_basis_alert: 2
+    arb_basis_direction: 2
+    arb_basis_pp: 2
+    arb_opportunity: 2
+    basket_signal: 2
+    body_ratio: 2
+    breadth_ex_top5_pct: 2
+    breadth_gap_pct: 2
+    const_breakout_long_count: 2
+    const_breakout_short_count: 2
+    constituent_dispersion_pct: 2
+    ff_breadth_pct: 2
+    gap_dir: 2
+    gap_pct: 2
+    gex_regime: 0
+    global_asia_bias: 2
+    global_bias: 2
+    global_prob: 2
+    hedge_basis_risk: 2
+    hedge_cost_pct: 1
+    hedge_instrument: 2
+    hedge_tier: 2
+    hedge_verdict: 2
+    hedged_basket_makes_sense: 2
+    idx_corr: 2
+    idx_corr_regime: 2
+    insurance_cost_pct: 1
+    oi_buildup: 2
+    oi_change_pct: 2
+    option_flow_bias: 2
+    option_gex_chg_cr: 0
+    option_move_major: 2
+    option_oi_chg_pct: 2
+    option_pcr_chg: 0
+    option_spot_chg_pct: 2
+    option_straddle_chg_pct: 2
+    option_straddle_pct: 2
+    option_vs_basket_divergence: 2
+    shadow_hedge_benefit_rupees: 1
+    shadow_hedge_benefit_total_rupees: 2
+    shadow_hedge_close_reason: 0
+    shadow_hedge_cost_pct: 1
+    shadow_hedge_cost_rupees: 1
+    shadow_hedge_cost_total_rupees: 2
+    shadow_hedge_day_pnl_with_hedge_rupees: 2
+    shadow_hedge_entry_verdict: 1
+    shadow_hedge_instrument: 1
+    shadow_hedge_net_pnl_pct_capital: 2
+    shadow_hedge_net_pnl_rupees: 2
+    shadow_hedge_notional_rupees: 1
+    shadow_hedge_option_type: 1
+    shadow_hedge_position_pnl_pct_notional: 1
+    shadow_hedge_position_pnl_rupees: 1
+    shadow_hedge_status: 1
+    shadow_hedge_strike: 1
+    shadow_hedge_total_pnl_with_hedge_rupees: 2
+    shadow_hedge_value_rupees: 1
+    spot_change_pct: 2
+    spot_vs_vwap_pct: 0
+    vix1d_proxy: 0
+    vix1d_source: 0
+    vix_change_pct: 0
+    volume_ratio: 0
+    vwap_side: 0
+    whiplash_level: 2
+    whiplash_score: 2
+    wick_rejection_ratio: 0
+    would_pass_retest: 0
+    would_pass_second_close: 0
+
+
+
+
+
+  Daily soft snapshot (expE_daily.csv):
+    NIFTY: dispersion_pct=1.005, option_straddle_pct=0.916, option_straddle_chg_pct=-0.109, option_oi_chg_pct=-4.79, option_move_major=False, basis_pp=0.255, basis_direction=index_rich, basis_alert=True, arb_opportunity=short_index_long_basket_review, option_flow_bias=bullish, option_vs_basket_divergence=option_bullish_basket_weak, basket_signal=long_constituents_wait_confirmation, hedge_instrument=index_put, hedge_cost_pct=0.001, hedge_verdict=no_actionable_basket_signal, hedged_basket_makes_sense=False, hedge_basis_risk=low, whiplash_score=45, whiplash_level=ELEVATED, hedge_tier=half_size_plus_protective_index_option, insurance_cost_pct=0.001, shadow_hedge_status=CLOSED, shadow_hedge_instrument=index_call, shadow_hedge_option_type=CE, shadow_hedge_strike=26685.01, shadow_hedge_notional_rupees=244995.74, shadow_hedge_cost_rupees=5.98, shadow_hedge_cost_pct=0.002, shadow_hedge_benefit_rupees=0, shadow_hedge_pnl_rupees=-4.78, shadow_hedge_pnl_pct_notional=-0.002, shadow_hedge_entry_verdict=hedged_basket_makes_sense_proxy, shadow_hedge_close_reason=session_end
+    BANKNIFTY: dispersion_pct=1.821, option_straddle_pct=1.077, option_straddle_chg_pct=1.796, option_oi_chg_pct=-15.32, option_move_major=True, basis_pp=0.379, basis_direction=index_rich, basis_alert=True, arb_opportunity=short_index_long_basket_review, option_flow_bias=bullish, option_vs_basket_divergence=option_bullish_basket_weak, basket_signal=long_constituents_wait_confirmation, hedge_instrument=index_put, hedge_cost_pct=0.001, hedge_verdict=major_option_move_wait_basket_confirmation, hedged_basket_makes_sense=False, hedge_basis_risk=moderate, whiplash_score=55, whiplash_level=HIGH, hedge_tier=protective_index_option_or_collar_or_stand_aside, insurance_cost_pct=0.001, shadow_hedge_status=CLOSED, shadow_hedge_instrument=index_put, shadow_hedge_option_type=PE, shadow_hedge_strike=59995.68, shadow_hedge_notional_rupees=244995.74, shadow_hedge_cost_rupees=2.68, shadow_hedge_cost_pct=0.001, shadow_hedge_benefit_rupees=0, shadow_hedge_pnl_rupees=-0.25, shadow_hedge_pnl_pct_notional=-0, shadow_hedge_entry_verdict=hedged_basket_makes_sense_proxy, shadow_hedge_close_reason=session_end
+
+  Paper-only shadow hedge cost/benefit & total P&L impact (log-only, counterfactual):
+    Proxy assumptions: 1.0x index-equivalent notional split equally across configured indices;
+    5% OTM index option, ~7-day horizon, Black-Scholes with India VIX/spot; no bid-ask/slippage;
+    real historical option premiums/greeks unavailable. expE's ledger/orders are NOT changed.
+    Target day 2026-12-24:
+      shadow positions: active=0, closed_today=2
+      premium cost: Rs.8.66 (0.0018% capital)  |  intrinsic benefit: Rs.0.0 (0.0% capital)
+      net benefit (benefit-cost): Rs.-8.66  |  benefit/cost: 0.00x  |  shadow option MTM P&L: Rs.-5.03 (-0.001% capital)
+      day P&L: actual Rs.0.0 -> with shadow hedge Rs.-5.03  |  total P&L: actual Rs.-10008.51 -> with shadow hedge Rs.-10013.54
+    Live-day cumulative (2 day(s) with shadow fields, 2 day(s) with hedge activity):
+      premium cost Rs.15.21  |  intrinsic benefit Rs.0.00  |  benefit/cost 0.00x  |  net shadow MTM P&L Rs.-0.46
+      cumulative actual day P&L sum Rs.+0.00 -> with shadow hedge Rs.-0.46 (impact Rs.-0.46)
+
+------------------------------------------------------------------------
+3B. SIGNAL DIRECTIONAL SCORING (per trade, today only)
+------------------------------------------------------------------------
+  Type   Signal              Calls  Correct Incorrect Neutral Blocked Accuracy Score   Impact
+  -----  --------------------  -----  ------- --------- ------- ------- -------- -----  ------
+  Comments:
+  soft  gex_regime               0        0          0        2        0       n/a       0  Virtual: no bearish-signalled trades taken
+          Negative gamma = dealers hedge into moves, dampens breakouts
+  soft  pcr_oi                   0        0          0        2        0       n/a       0  Virtual: no bearish-signalled trades taken
+          PCR > 1.0 = put skew, bearish for longs
+  soft  whiplash_level           0        0          0        2        0       n/a       0  Virtual: no bearish-signalled trades taken
+          ELEVATED/HIGH = choppy, no-trend regime
+  soft  option_straddle_pct      0        0          0        2        0       n/a       0  Virtual: no bearish-signalled trades taken
+          Low IV (<1%) = theta headwind for long premium
+  soft  option_move_major        0        0          0        2        0       n/a       0  Virtual: no bearish-signalled trades taken
+          Unstable OI/straddle = avoid breakout chase
+  soft  soft_alerts              0        0          0        2        0       n/a       0  Virtual: no bearish-signalled trades taken
+          Breadth divergence alerts = narrow participation
+  hard  body_filter              0        0          0        0        2       n/a       0  Real: blocked 2 trade(s); cross-experiment outcome: saved Rs.0 on 0 loser(s), missed Rs.57,552 on 2 winner(s), net Rs.-57,552
+          Breakout body vs avg8; expD adaptive 0.2-1.4x by regime, expC 0.6x/expE 1.0x static
+  hard  volume_filter            0        0          0        0        2       n/a       0  Real: blocked 2 trade(s); cross-experiment outcome: saved Rs.18,092 on 2 loser(s), missed Rs.0 on 0 winner(s), net Rs.+18,092
+          Bar volume must be >= 1.0x avg20
+
+  Scoring rules (LONG trades only):
+  * Soft signals: bearish read on DOWN/FLAT outcome = correct; bullish read on UP = correct;
+    neutral reads are not counted. Score = correct - incorrect.
+    Virtual impact = P&L that would have been saved/missed if the signal had blocked entry.
+  * Hard filters: entry gates (AND-gated). 'Blocked' = trades skipped by this filter.
+    Real impact = cross-experiment P&L avoided/missed when the same signal was taken
+    in another experiment (e.g. expC took a BANKNIFTY trade expD blocked on body_filter).
+  Single-day sample, not statistically validated.
+
+------------------------------------------------------------------------
+3C. SIGNAL QUALITY (probability-of-profit label per signal)
+  POSITIVE = soft signals suggest high POP | NEGATIVE = low POP | NEUTRAL = mixed/missing
+
+  No signal quality data available today.
+
+  Outcome R by bucket (trailing 30 days ending target date):
+    signal_quality live days: POOLED=0 (minimum 20 for promotion review; expC=0, expD=0, expE=0)
+    signal_quality POOLED: POSITIVE: n=0 | NEGATIVE: n=0 | NEUTRAL: n=0
+    vol_timing_signal live days (P2 log-only): POOLED=0 (minimum 20 for promotion review; expC=0, expD=0, expE=0)
+    vol_timing_signal POOLED: POSITIVE: n=0 | NEGATIVE: n=0 | NEUTRAL: n=0
+
+------------------------------------------------------------------------
+3D. MARKET RETROSPECTIVE (hindsight, independent of captured signals)
+------------------------------------------------------------------------
+  Reads only 15m OHLC index bars; ignores experiment signals/trades.
+  Caveat: one-day hindsight on underlying spot points/% only; option
+  premiums/greeks, bid-ask/slippage and costs are not modeled. Not a
+  tested strategy and not a basis to change live gates.
+  OHLC source: expC
+
+  Session tape:
+    BANKNIFTY: prev close 62792.8 | gap +0.18% | open 62907.85 | high 63235.45 @12:45 | low 62666.00 @09:15 | close 62980.70
+      day +0.30% | open->close +0.12% | range 569.45 (0.91%) | close location 55% of range | equal-weight VWAP proxy (no volume) 62986.45
+    NIFTY: prev close 25433.15 | gap +0.23% | open 25490.45 | high 25496.25 @09:15 | low 25253.35 @15:00 | close 25271.95
+      day -0.63% | open->close -0.86% | range 242.90 (0.95%) | close location 8% of range | equal-weight VWAP proxy (no volume) 25325.22
+
+  Mechanical opportunity scan (signal on bar close, entry next bar
+  open, stop per setup, otherwise EOD close):
+    BANKNIFTY mc_breakdown LONG: signal 12:30 -> entry 12:45 @63151.35 stop 62666.00 -> EOD @62980.70 (-170.65 pts / -0.27% / -0.35R; MFE 84.10, MAE 239.70)
+    BANKNIFTY opening_range LONG: signal 12:30 -> entry 12:45 @63151.35 stop 62666.00 -> EOD @62980.70 (-170.65 pts / -0.27% / -0.35R; MFE 84.10, MAE 239.70)
+    BANKNIFTY gap_fade SHORT: signal 10:00 -> entry 10:15 @62915.90 stop 63107.05 -> STOP @63107.05 (-191.15 pts / -0.30% / -1.00R; MFE 155.90, MAE 243.70)
+    BANKNIFTY mc_breakdown SHORT: signal 10:00 -> entry 10:15 @62915.90 stop 63107.05 -> STOP @63107.05 (-191.15 pts / -0.30% / -1.00R; MFE 155.90, MAE 243.70)
+    NIFTY gap_fade SHORT: signal 09:15 -> entry 09:30 @25464.45 stop 25496.25 -> EOD @25271.95 (+192.50 pts / +0.76% / +6.05R; MFE 211.10, MAE 10.00)
+    NIFTY mc_breakdown SHORT: signal 09:45 -> entry 10:00 @25385.80 stop 25496.25 -> EOD @25271.95 (+113.85 pts / +0.45% / +1.03R; MFE 132.45, MAE 7.20)
+    NIFTY opening_range SHORT: signal 09:45 -> entry 10:00 @25385.80 stop 25496.25 -> EOD @25271.95 (+113.85 pts / +0.45% / +1.03R; MFE 132.45, MAE 7.20)
+
+  Top 2 hindsight money-making opportunities & suggested capture:
+    1. NIFTY gap_fade SHORT (09:30 @25464.45 -> EOD @25271.95, +0.76%, +6.05R; MFE 211.10, MAE 10.00)
+       Why: gap up +0.23% then close below day open 25490.45.
+       Suggested strategy (paper-only): Failed gap-up fade short (paper-only candidate): when the index gaps >= 0.10% and a 15m bar closes back below the day open, short next bar open with stop above the morning high so far; hold to close or trail after 1R. Do not gate by lagging EMA50.
+    2. NIFTY mc_breakdown SHORT (10:00 @25385.80 -> EOD @25271.95, +0.45%, +1.03R; MFE 132.45, MAE 7.20)
+       Why: first close below 09:30 bar low 25412.65.
+       Suggested strategy (paper-only): Morning mother-bar breakdown short (paper-only candidate): first 15m close below the 09:30 mother-bar low (10:00 entry), no EMA50 gate, stop beyond the session extreme so far, hold to close. Use a gap/failed-gap regime check instead of a lagging EMA.
+  Promotion rule: these are hindsight candidate templates, not live
+  rules. Backtest across 1-2 years with costs/option premiums and
+  forward paper-test in a separate arm before touching production.
+
+------------------------------------------------------------------------
+4. INSIGHTS
+------------------------------------------------------------------------
+  - expE underperformed expC today (+0.00 vs +19,730.05). expE's tighter -8% stop vs expC's -10% stop may have caused premature exits on noise.
+  - Paper shadow hedge today cost Rs.8.66 and returned Rs.0.00 intrinsic protection (net MTM Rs.-5.03); it reduced counterfactual expE day P&L (ledger unchanged).
+  - Over 2 live day(s), shadow hedges cost Rs.15.21 with Rs.0.00 intrinsic benefit and net MTM P&L Rs.-0.46 (counterfactual day P&L +0.00 -> -0.46).
+
+------------------------------------------------------------------------
+5. NEXT STEPS FOR FUTURE ANALYSIS
+------------------------------------------------------------------------
+  1. Run this report daily after 15:40 IST to build a time series of soft-signal vs outcome.
+  2. After 20-30 trading days, compute correlation between each soft feature and trade R to
+     identify which soft signals have predictive value before promoting to hard filters.
+  3. Compare expE (soft filters, -8% stop) vs expC (no soft filters, -10% stop) vs expD
+     (-8% stop, stagnation exit) to isolate which rule changes drive P&L differences.
+  4. If global_bias conflict or gap_dir shows consistent negative R, consider testing
+     entry_filter_mode='hard' for those specific conditions in a shadow arm.
+  5. Track constituent breakout alignment over time: does net_breakout > 0 predict wins?
+  6. Collect historical FII/DII and option OI/PCR/GEX to backfill P7 soft practices that
+     are currently unavailable for backtesting.
+  7. Add friction (slippage ~0.03R/trade) to the backtest proxy so live exits can be
+     validated against simulated results.
+  8. Track the new log-only arbitrage/basis, basket+option-hedge and whiplash/insurance
+     fields across 20-30 trading days; keep them log-only until statistically validated.
+  9. Review the paper shadow hedge ledger daily (cost, intrinsic benefit, benefit/cost,
+     MTM P&L and counterfactual day/total P&L); keep it log-only and never alter expE orders.
+ 10. After 20-30 trading days with hedge events, evaluate whether the shadow hedge improves
+     total and risk-adjusted P&L net of premium cost before promoting any hedge action.
+
+========================================================================
+Report generated by daily_report.py
+========================================================================
