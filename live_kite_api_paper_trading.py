@@ -908,6 +908,129 @@ def adaptive_body_threshold(base: float, *, whiplash_level=None,
     return eff, reasons
 
 
+def signal_quality_class(side: str, *, whiplash_level=None,
+                         realized_vs_implied=None, breadth_divergence=None,
+                         breadth_gap_pct=None, pcr_oi=None, gex_regime=None,
+                         option_straddle_pct=None, arb_basis_direction=None,
+                         option_flow_bias=None, adx=None) -> Tuple[str, float, list]:
+    """Classify a signal's probability-of-profit direction from soft signals.
+
+    Returns (label, score, reasons) where:
+      label   = "POSITIVE" (high POP), "NEGATIVE" (low POP), or "NEUTRAL"
+      score   = net bullish (+) / bearish (-) soft-signal score
+      reasons = short strings logged for offline evaluation
+
+    Convention (LONG side): bearish soft reads lower POP, bullish reads raise it.
+    SHORT side inverts every read. Missing inputs are treated as neutral (0).
+    """
+    try:
+        side_up = str(side or "").strip().upper()
+    except AttributeError:
+        side_up = ""
+    if side_up not in ("LONG", "SHORT"):
+        return "NEUTRAL", 0.0, []
+
+    # Each rule contributes +1 (bullish for LONG) or -1 (bearish for LONG).
+    # Missing inputs contribute 0.
+    score = 0.0
+    reasons = []
+
+    def _add(condition: bool, bullish: bool, tag: str) -> None:
+        nonlocal score
+        if not condition:
+            return
+        score += 1.0 if bullish else -1.0
+        reasons.append(tag)
+
+    lvl = str(whiplash_level or "").strip().upper()
+    # Whiplash: LOW = trending (good for breakouts), ELEVATED/HIGH = choppy.
+    _add(lvl == "LOW", True, "whiplash_LOW(+bullish)")
+    _add(lvl in ("ELEVATED", "HIGH"), False, f"whiplash_{lvl}(-bearish)")
+
+    # Realized vs implied: >1 = vol realizing (breakouts follow through),
+    # <0.5 = theta decay (long premium bleeds).
+    try:
+        rvi = float(realized_vs_implied)
+        rvi_ok = np.isfinite(rvi)
+    except (TypeError, ValueError):
+        rvi_ok = False
+        rvi = None
+    _add(rvi_ok and rvi > 1.0, True, "realized_gt_implied(+bullish)")
+    _add(rvi_ok and rvi < 0.5, False, "realized_lt_implied(-bearish)")
+
+    # Breadth divergence: index_up_breadth_weak = narrow participation (bad for longs).
+    _add(breadth_divergence == "aligned_up", True, "breadth_aligned_up(+bullish)")
+    _add(breadth_divergence == "index_up_breadth_weak", False,
+         "breadth_index_up_weak(-bearish)")
+    try:
+        gap = float(breadth_gap_pct)
+        gap_ok = np.isfinite(gap)
+    except (TypeError, ValueError):
+        gap_ok = False
+        gap = None
+    _add(gap_ok and gap >= -5.0, True, "breadth_gap_not_weak(+bullish)")
+    _add(gap_ok and gap <= -10.0, False, "breadth_gap_weak(-bearish)")
+
+    # PCR: >1 = put skew (bearish for longs), <1 = call skew (bullish).
+    try:
+        pcr = float(pcr_oi)
+        pcr_ok = np.isfinite(pcr)
+    except (TypeError, ValueError):
+        pcr_ok = False
+        pcr = None
+    _add(pcr_ok and pcr < 1.0, True, "pcr_call_skew(+bullish)")
+    _add(pcr_ok and pcr > 1.0, False, "pcr_put_skew(-bearish)")
+
+    # GEX regime: positive = dealers support breakouts, negative = dampen them.
+    g = str(gex_regime or "").strip().lower()
+    _add(g == "positive", True, "gex_positive(+bullish)")
+    _add(g == "negative", False, "gex_negative(-bearish)")
+
+    # Straddle pct: <1% = low IV theta headwind for long premium (bearish).
+    try:
+        sp = float(option_straddle_pct)
+        sp_ok = np.isfinite(sp)
+    except (TypeError, ValueError):
+        sp_ok = False
+        sp = None
+    _add(sp_ok and sp >= 1.0, True, "straddle_iv_adequate(+bullish)")
+    _add(sp_ok and sp < 1.0, False, "straddle_low_iv(-bearish)")
+
+    # Arb basis: index_rich = distortion vs futures basket (caution).
+    abd = str(arb_basis_direction or "").strip().lower()
+    _add(abd != "index_rich" and abd != "", True, "basis_not_index_rich(+bullish)")
+    _add(abd == "index_rich", False, "basis_index_rich(-bearish)")
+
+    # Option flow bias.
+    ofb = str(option_flow_bias or "").strip().lower()
+    _add(ofb == "bullish", True, "flow_bullish(+bullish)")
+    _add(ofb == "bearish", False, "flow_bearish(-bearish)")
+
+    # ADX trend strength.
+    try:
+        adx_v = float(adx)
+        adx_ok = np.isfinite(adx_v)
+    except (TypeError, ValueError):
+        adx_ok = False
+        adx_v = None
+    _add(adx_ok and adx_v > 25.0, True, "adx_trending(+bullish)")
+    _add(adx_ok and adx_v < 20.0, False, "adx_choppy(-bearish)")
+
+    # Invert for SHORT side.
+    if side_up == "SHORT":
+        score = -score
+        reasons = [r.replace("(+bullish)", "(-bearish-for-short)")
+                   .replace("(-bearish)", "(+bullish-for-short)") for r in reasons]
+
+    label = "NEUTRAL"
+    if score >= 1.0:
+        label = "POSITIVE"
+    elif score <= -1.0:
+        label = "NEGATIVE"
+
+    return label, round(score, 2), reasons
+
+
 def strike_step_for(index: str) -> int:
     """Strike grid for one index (NIFTY 50, BANKNIFTY/SENSEX 100)."""
     if index == "BANKNIFTY":
@@ -2275,6 +2398,32 @@ class LivePaperTrader:
             step=float(getattr(self.cfg, "body_min_adj_step", 0.2)),
             min_mult=float(getattr(self.cfg, "body_min_min", 0.2)),
             max_mult=float(getattr(self.cfg, "body_min_max", 1.4)),
+        )
+
+    def _signal_quality(self, index: str, side: str, ev: Optional[dict] = None) -> Tuple[str, float, list]:
+        """Classify signal probability-of-profit from soft regime fields.
+
+        Returns (label, score, reasons): POSITIVE / NEGATIVE / NEUTRAL.
+        Reads whiplash, breadth, PCR, GEX, straddle IV, arb basis, option flow,
+        and ADX from the in-memory soft snapshots refreshed at candle close.
+        Fail-open to NEUTRAL when inputs are missing.
+        """
+        whip = self.whiplash_latest.get(index) or {}
+        arb = self.arbitrage_latest.get(index) or {}
+        snap = self.constituent_impact_snapshots.get(index) or {}
+        latest = self.soft_latest.get(index, {})
+        return signal_quality_class(
+            side,
+            whiplash_level=whip.get("whiplash_level"),
+            realized_vs_implied=arb.get("realized_vs_implied_ratio"),
+            breadth_divergence=latest.get("breadth_divergence"),
+            breadth_gap_pct=snap.get("breadth_gap_pct"),
+            pcr_oi=(self.option_positioning.get(index) or {}).get("pcr_oi"),
+            gex_regime=(self.option_positioning.get(index) or {}).get("gex_regime"),
+            option_straddle_pct=arb.get("option_straddle_pct"),
+            arb_basis_direction=arb.get("basis_direction"),
+            option_flow_bias=arb.get("option_flow_bias"),
+            adx=ev.get("adx") if ev else None,
         )
 
     def _on_candle_close(self, candle: dict, index: str) -> None:
@@ -4623,6 +4772,12 @@ class LivePaperTrader:
             row["body_min_delta"] = ev.get("body_min_delta")
             row["body_min_adjust"] = ev.get("body_min_adjust")
         try:
+            # Signal quality: POSITIVE / NEGATIVE / NEUTRAL probability-of-profit
+            # label derived from soft regime signals (log-only, never gates).
+            sq_label, sq_score, sq_reasons = self._signal_quality(index, signal, ev)
+            row["signal_quality"] = sq_label
+            row["signal_quality_score"] = sq_score
+            row["signal_quality_reasons"] = ";".join(sq_reasons) if sq_reasons else "none"
             soft_fields = self._soft_signal_fields(
                 index, side=signal, ev=ev, candle_start=signal_time)
             row.update(soft_fields)

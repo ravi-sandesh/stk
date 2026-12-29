@@ -851,6 +851,38 @@ def _print_signal_scoring(scoring: dict, line) -> None:
     line("")
 
 
+def _signal_quality_summary(target_date: date, line) -> None:
+    """Summarize signal_quality labels across all experiments for the date."""
+    line("-" * 72)
+    line("3C. SIGNAL QUALITY (probability-of-profit label per signal)")
+    line("  POSITIVE = soft signals suggest high POP | NEGATIVE = low POP | NEUTRAL = mixed/missing")
+    line("")
+    any_data = False
+    for tag in EXPERIMENTS:
+        sig_path = BASE / f"live_paper_trade_log_{tag}_signals.csv"
+        sig = _read_csv(sig_path)
+        if sig is None or sig.empty or "signal_quality" not in sig.columns:
+            continue
+        sig = sig.copy()
+        if "signal_time" in sig.columns:
+            sig["signal_time"] = pd.to_datetime(sig["signal_time"], errors="coerce")
+            sig = sig[sig["signal_time"].dt.date == target_date]
+        if sig.empty:
+            continue
+        any_data = True
+        total = len(sig)
+        pos = int((sig["signal_quality"] == "POSITIVE").sum())
+        neg = int((sig["signal_quality"] == "NEGATIVE").sum())
+        neu = int((sig["signal_quality"] == "NEUTRAL").sum())
+        avg_score = sig["signal_quality_score"].mean() if "signal_quality_score" in sig.columns else float("nan")
+        line(f"  {tag}: {total} signals  |  POSITIVE {pos} ({pos/total*100:.0f}%)  "
+             f"NEGATIVE {neg} ({neg/total*100:.0f}%)  NEUTRAL {neu} ({neu/total*100:.0f}%)  "
+             f"avg score {avg_score:+.2f}")
+    if not any_data:
+        line("  No signal quality data available today.")
+    line("")
+
+
 def fmt_money(x: Optional[float]) -> str:
     if x is None or (isinstance(x, float) and pd.isna(x)):
         return "n/a"
@@ -1131,6 +1163,7 @@ def build_report(target_date: date) -> str:
     scoring.update(score_soft_signals_daily(target_date))
     scoring.update(score_hard_signals_daily(target_date))
     _print_signal_scoring(scoring, line)
+    _signal_quality_summary(target_date, line)
 
     # ---- Insights ----
     line("-" * 72)
