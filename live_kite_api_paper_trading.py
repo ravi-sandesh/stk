@@ -786,6 +786,21 @@ def _body_pct(open_: float, high: float, low: float, close: float) -> float:
     return 100.0 * abs(float(close) - float(open_)) / rng
 
 
+def _valid_option_price(value) -> Optional[float]:
+    """Return a finite, positive option price, else None.
+
+    MODE_FULL depth payloads can briefly carry 0/NaN/stale prices; treating
+    them as real fills produced zero-premium entries and Rs.0.01 exits.
+    """
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(price) or price <= 0:
+        return None
+    return price
+
+
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """Add mother-candle, EMA50 trend and ADX columns to an OHLC dataframe."""
     out = df.copy()
@@ -1251,8 +1266,13 @@ class LivePaperTrader:
         # 15m volume (the spot index publishes volume=0 on Kite). The volume
         # confirmation rule reads this series.
         self.fut_token: dict[str, Optional[int]] = {i: None for i in self.indices}
-        # Bar-start -> futures volume, populated at warm-up and on-demand.
+        # Bar-start -> futures volume, populated at warm-up and refreshed on
+        # the heartbeat thread. The ticker/lock path only reads this cache.
         self._fut_vol_cache: dict[str, dict] = {i: {} for i in self.indices}
+        self._last_fut_vol_refresh: Optional[datetime] = None
+        self._fut_vol_last_bucket: dict[str, Optional[datetime]] = {
+            i: None for i in self.indices
+        }
         self.vix_token: Optional[int] = None
         self.instruments_nse = pd.DataFrame()
         self.instruments_nfo = pd.DataFrame()
@@ -1674,7 +1694,9 @@ class LivePaperTrader:
             rows = None
         if not rows:
             return
-        cache = self._fut_vol_cache[index]
+        # Build a fresh dict and swap it in so a reader iterating the old cache
+        # on the ticker thread never sees a concurrent mutation.
+        cache = dict(self._fut_vol_cache.get(index) or {})
         for r in rows:
             ts = r.get("date")
             if isinstance(ts, pd.Timestamp):
@@ -1682,23 +1704,58 @@ class LivePaperTrader:
             if ts.tzinfo is not None:
                 ts = ts.astimezone(IST).replace(tzinfo=None)
             cache[ts] = float(r.get("volume") or 0.0)
+        self._fut_vol_cache[index] = cache
 
     def _futures_volume(self, index: str, bar_start: datetime) -> Optional[float]:
-        """Futures 15m volume for `bar_start`, loading on demand if missing."""
-        cache = self._fut_vol_cache[index]
-        if bar_start in cache:
-            return cache[bar_start]
-        token = self.fut_token.get(index)
-        if token is None:
+        """Cached futures 15m volume for `bar_start` (never does network I/O).
+
+        Called from the ticker thread under `self.lock` (candle-close volume
+        filter and soft fields). A REST fetch here stalled all option ticks and
+        stops; the cache is warmed at startup and refreshed on the heartbeat.
+        """
+        cache = self._fut_vol_cache.get(index)
+        if not cache:
             return None
-        try:
-            oh = self._fetch_bar(token, bar_start, retries=1)
-        except Exception:
-            oh = None
-        if oh is not None:
-            cache[bar_start] = oh.get("volume", 0.0)
-            return oh.get("volume", 0.0)
-        return None
+        return cache.get(bar_start)
+
+    def _refresh_futures_volume(self, now: Optional[datetime] = None) -> None:
+        """Refresh cached futures volumes on the heartbeat thread (fail-open).
+
+        Refreshes the in-progress 15m futures bar every 5s and finalizes the
+        just-closed bucket once after rollover, so the volume filter still has
+        near-complete data at candle close without any ticker-thread REST call.
+        """
+        now = now or now_ist()
+        last = self._last_fut_vol_refresh
+        if last is not None and (now - last).total_seconds() < 5:
+            return
+        self._last_fut_vol_refresh = now
+        bucket = now.replace(minute=(now.minute // 15) * 15,
+                             second=0, microsecond=0)
+        for index in self.indices:
+            token = self.fut_token.get(index)
+            if token is None:
+                continue
+            starts = [bucket]
+            prev_bucket = self._fut_vol_last_bucket.get(index)
+            if prev_bucket is not None and prev_bucket != bucket:
+                starts.append(prev_bucket)
+            self._fut_vol_last_bucket[index] = bucket
+            cache = dict(self._fut_vol_cache.get(index) or {})
+            changed = False
+            for bar_start in starts:
+                try:
+                    oh = self._fetch_bar(token, bar_start, retries=1)
+                except Exception as exc:
+                    logging.debug("Futures volume refresh %s %s failed "
+                                  "(fail-open): %s",
+                                  index, bar_start, exc)
+                    oh = None
+                if oh is not None:
+                    cache[bar_start] = float(oh.get("volume") or 0.0)
+                    changed = True
+            if changed:
+                self._fut_vol_cache[index] = cache
 
     def _fetch_history(self, token: int, label: str, **kwargs):
         """historical_data(15minute) with retries; rows, or None if all fail.
@@ -1828,7 +1885,8 @@ class LivePaperTrader:
                 logging.debug("Global index %s (%s) fetch failed: %s",
                               display, ticker, exc)
         self.global_index_trend = trends
-        self.global_index_weighted_pct = round(weighted, 4) if weight_sum > 0 else None
+        self.global_index_weighted_pct = (
+            round(weighted / weight_sum, 4) if weight_sum > 0 else None)
         # Probability: 50% neutral baseline; each 1% weighted global move shifts
         # by GLOBAL_INDEX_PROB_SCALE points, clamped to [0, 100].
         if self.global_index_weighted_pct is not None:
@@ -2147,6 +2205,32 @@ class LivePaperTrader:
             if getattr(df["start"].dt, "tz", None) is not None:
                 df["start"] = df["start"].dt.tz_localize(None)
             df = df.set_index("start")[["open", "high", "low", "close"]]
+            now = now_ist()
+            today = now.date()
+            # Previous session close for live gap computation: strictly a bar
+            # from before today. On a mid-session restart today's bars are in
+            # the history, so the last row overall is today's price, not the
+            # prior close.
+            prior = df[df.index.date < today]
+            self._prev_close[index] = None
+            if len(prior):
+                try:
+                    prev_close_val = float(prior["close"].iloc[-1])
+                    self._prev_close[index] = prev_close_val
+                    logging.debug("Warm-up %s: prev_close=%.2f from %s",
+                                  index, prev_close_val, prior.index[-1])
+                except (IndexError, ValueError, TypeError):
+                    self._prev_close[index] = None
+            # Today's open from today's first bar, so live soft gap fields work
+            # immediately after a mid-session restart instead of waiting for a
+            # day-boundary candle that may already have passed.
+            today_rows = df[df.index.date == today]
+            try:
+                self._today_open[index] = (
+                    float(today_rows["open"].iloc[0])
+                    if len(today_rows) else None)
+            except (IndexError, ValueError, TypeError):
+                self._today_open[index] = None
             # Mid-session restart: Kite's history already contains the in-progress
             # 15m bar. Hand it to CandleBuilder as `current` so the next tick resumes
             # it; otherwise the first live bar is a duplicate of the same bucket and
@@ -2155,7 +2239,6 @@ class LivePaperTrader:
             # Session hours are checked explicitly (is_session_start alone is not
             # enough: its 15:15 upper bound is inside the 15:15-15:30 bucket).
             last_start = df.index[-1].to_pydatetime()
-            now = now_ist()
             in_session = dtime(9, 15) <= now.time() < dtime(15, 30)
             resumed_current = None
             if in_session and last_start <= now < last_start + timedelta(minutes=15):
@@ -2169,14 +2252,6 @@ class LivePaperTrader:
                 logging.info("Warm-up %s: resumed the in-progress %s bar.",
                              index, last_start.strftime("%H:%M"))
 
-            # Capture the previous session's close for live gap computation.
-            try:
-                prev_close_val = float(df["close"].iloc[-1])
-                self._prev_close[index] = prev_close_val
-                logging.debug("Warm-up %s: prev_close=%.2f from %s",
-                              index, prev_close_val, df.index[-1])
-            except (IndexError, ValueError, TypeError):
-                self._prev_close[index] = None
             # prime() clears the builder (and with it `current`), so the in-progress
             # bar has to be attached AFTER priming.
             count = self.candles[index].prime(df)
@@ -2277,10 +2352,12 @@ class LivePaperTrader:
             depth = tick.get("depth") or {}
             buy = depth.get("buy") or []
             sell = depth.get("sell") or []
-            bid = buy[0].get("price") if buy and isinstance(buy[0], dict) \
+            raw_bid = buy[0].get("price") if buy and isinstance(buy[0], dict) \
                 else tick.get("bid")
-            ask = sell[0].get("price") if sell and isinstance(sell[0], dict) \
+            raw_ask = sell[0].get("price") if sell and isinstance(sell[0], dict) \
                 else tick.get("ask")
+            bid = _valid_option_price(raw_bid)
+            ask = _valid_option_price(raw_ask)
             if bid is not None or ask is not None:
                 with self.lock:
                     self.last_option_depth[token] = (bid, ask)
@@ -2931,6 +3008,8 @@ class LivePaperTrader:
         quote = premium
         slip = self.cfg.slippage_points
         entry_bid, entry_ask = self.last_option_depth.get(token, (None, None))
+        entry_bid = _valid_option_price(entry_bid)
+        entry_ask = _valid_option_price(entry_ask)
         if entry_ask is not None:
             premium = float(entry_ask)
             self._dbg("%s MODE_FULL fill | ask Rs.%.2f -> fill Rs.%.2f",
@@ -3032,6 +3111,8 @@ class LivePaperTrader:
             cur_bar = self.candles[index].current
             spot_entry = cur_bar.get("close") if cur_bar else None
             entry_bid, entry_ask = self.last_option_depth.get(token, (None, None))
+            entry_bid = _valid_option_price(entry_bid)
+            entry_ask = _valid_option_price(entry_ask)
             atr_val = atr
             premium_atr = (premium / float(atr_val)
                            if atr_val is not None and np.isfinite(float(atr_val))
@@ -3163,10 +3244,18 @@ class LivePaperTrader:
                     chain = self._option_chain(index, opp_opt_type)
                     if chain is not None:
                         expiries = sorted(chain["expiry"].dt.date.unique())
-                        chosen = next(
-                            (e for e in expiries
-                             if (e - now_ist().date()).days
-                             == int(tr.get("dte", 0))), None)
+                        try:
+                            expiry_date = pd.Timestamp(expiry).date()
+                        except Exception:
+                            expiry_date = None
+                        chosen = (expiry_date
+                                  if expiry_date in expiries else None)
+                        if chosen is None and expiry_date is not None:
+                            target_dte = (expiry_date - now_ist().date()).days
+                            chosen = next(
+                                (e for e in expiries
+                                 if (e - now_ist().date()).days == target_dte),
+                                None)
                         if chosen is not None:
                             row = chain[
                                 (chain["expiry"].dt.date == chosen)
@@ -3510,6 +3599,8 @@ class LivePaperTrader:
                 q2 = int(tr["q1_lots"] * self.cfg.scale_qty_ratio)
                 # The trigger is a mark price; the add fills at the ask.
                 entry_bid, entry_ask = self.last_option_depth.get(token, (None, None))
+                entry_bid = _valid_option_price(entry_bid)
+                entry_ask = _valid_option_price(entry_ask)
                 if entry_ask is not None:
                     fill = float(entry_ask)
                 else:
@@ -3764,8 +3855,10 @@ class LivePaperTrader:
         slip = self.cfg.slippage_points
         exit_quote = exit_premium
         exit_bid, exit_ask = self.last_option_depth.get(token, (None, None))
+        exit_bid = _valid_option_price(exit_bid)
+        exit_ask = _valid_option_price(exit_ask)
         if exit_bid is not None:
-            exit_premium = max(0.01, float(exit_bid))
+            exit_premium = max(0.01, exit_bid)
         else:
             # The floor is unconditional: a fill can never be negative, and with
             # slippage off a bogus 0.0 quote must not book a Rs.0 exit.
@@ -3867,6 +3960,8 @@ class LivePaperTrader:
         net_r = net_pnl / planned_risk if planned_risk > 0 else None
         src = exit_source or tr.get("exit_source") or "unknown"
         exit_bid, exit_ask = self.last_option_depth.get(token, (None, None))
+        exit_bid = _valid_option_price(exit_bid)
+        exit_ask = _valid_option_price(exit_ask)
         ev = tr.get("evidence") or {}
 
         entry_ref = tr.get("entry_ts") or tr.get("entry_time")
@@ -3898,10 +3993,12 @@ class LivePaperTrader:
                       f"{'30' if sig_time.minute >= 30 else '00'}"
                       if sig_time is not None else None)
         expiry_day = (tr.get("dte") == 0) if tr.get("dte") is not None else None
-        spread_entry = (float(tr["entry_ask"]) - float(tr["entry_bid"])
-                        if tr.get("entry_ask") is not None
-                        and tr.get("entry_bid") is not None else None)
-        spread_exit = (float(exit_ask) - float(exit_bid)
+        _entry_bid = _valid_option_price(tr.get("entry_bid"))
+        _entry_ask = _valid_option_price(tr.get("entry_ask"))
+        spread_entry = (_entry_ask - _entry_bid
+                        if _entry_ask is not None
+                        and _entry_bid is not None else None)
+        spread_exit = (exit_ask - exit_bid
                        if exit_ask is not None and exit_bid is not None else None)
 
         self._append_log_row(
@@ -5958,6 +6055,7 @@ class LivePaperTrader:
                 self._day_max_dd = 0.0
                 self._day_max_dd_pct = 0.0
                 self._day_open_gap = {i: None for i in self.indices}
+                self._today_open = {i: None for i in self.indices}
                 self._path_last_sample = {i: None for i in self.indices}
                 self.soft_signal_latest = {i: {} for i in self.indices}
                 try:
@@ -6455,6 +6553,8 @@ class LivePaperTrader:
         self._fetch_global_index_trends()
         # Constituent breadth/impact snapshot (log-only, fail-open).
         self._fetch_constituent_impact()
+        # Keep futures volume cache warm off the ticker thread (fail-open).
+        self._refresh_futures_volume(now)
         # Soft, log-only regime inputs (never gate entries).
         self._fetch_option_positioning()
         self._maybe_fetch_flows()
