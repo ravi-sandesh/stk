@@ -267,19 +267,28 @@ def simulate_trade(df, sig, end_idx, leverage, sl_pct, target_pct, scale_pct, sc
         ts = df.index[j]
         is_eod = (ts.hour == SQUARE_OFF_H and ts.minute >= SQUARE_OFF_M) or \
                  (ts.hour == TRADE_END_H and ts.minute >= TRADE_END_M)
-        high_move = (float(bar["High"]) - entry_spot) / entry_spot * 100 * direction * leverage
-        low_move = (float(bar["Low"]) - entry_spot) / entry_spot * 100 * direction * leverage
+        # For a LONG option (side=+1) the bar's High is the favorable
+        # extreme and Low the adverse extreme. For a SHORT/PE trade
+        # (side=-1) those roles swap: Low is favorable and High is adverse.
+        # Keep the excursions direction-adjusted before testing scale/stop/
+        # target so short trades are not simulated with inverted barriers.
+        if direction > 0:
+            favorable_move = (float(bar["High"]) - entry_spot) / entry_spot * 100 * leverage
+            adverse_move = (float(bar["Low"]) - entry_spot) / entry_spot * 100 * leverage
+        else:
+            favorable_move = (entry_spot - float(bar["Low"])) / entry_spot * 100 * leverage
+            adverse_move = (entry_spot - float(bar["High"])) / entry_spot * 100 * leverage
         close_move = (float(bar["Close"]) - entry_spot) / entry_spot * 100 * direction * leverage
-        mfe = max(mfe, high_move); mae = min(mae, low_move)
+        mfe = max(mfe, favorable_move); mae = min(mae, adverse_move)
 
-        if (not scaled and scale_pct > 0 and high_move >= scale_pct * 100 and not scale_done):
+        if (not scaled and scale_pct > 0 and favorable_move >= scale_pct * 100 and not scale_done):
             scaled = True; scale_done = True
             stop_level = scale_pct * 0.5  # lock half distance
-        if not scaled and low_move <= stop_pct * 100:
+        if not scaled and adverse_move <= stop_pct * 100:
             exit_move = stop_pct * 100; exit_reason = "STOP"; exit_ts = ts; break
-        if scaled and low_move <= stop_level * 100:
+        if scaled and adverse_move <= stop_level * 100:
             exit_move = stop_level * 100; exit_reason = "SCALED_SL"; exit_ts = ts; break
-        if high_move >= target_pct * 100:
+        if favorable_move >= target_pct * 100:
             exit_move = target_pct * 100; exit_reason = "TARGET"; exit_ts = ts; break
         if is_eod:
             exit_move = close_move; exit_reason = "EOD"; exit_ts = ts; break

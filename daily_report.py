@@ -22,7 +22,7 @@ import argparse
 import csv
 import os
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -222,6 +222,7 @@ def expE_soft_analysis(signal_csv: Path, trade_csv: Path,
         "shadow_hedge_net_pnl_rupees", "shadow_hedge_net_pnl_pct_capital",
         "shadow_hedge_day_pnl_with_hedge_rupees",
         "shadow_hedge_total_pnl_with_hedge_rupees",
+        "vol_timing_signal", "vol_timing_score", "vol_timing_reasons",
     ]
     present = [c for c in soft_cols if c in cols]
     result["signals_with_soft"] = len(sig)
@@ -851,6 +852,194 @@ def _print_signal_scoring(scoring: dict, line) -> None:
     line("")
 
 
+QUALITY_EVAL_WINDOW_DAYS = 30
+QUALITY_EVAL_MIN_LIVE_DAYS = 20
+QUALITY_BUCKETS = ("POSITIVE", "NEGATIVE", "NEUTRAL")
+
+
+def _quality_bucket_stats(merged: pd.DataFrame, label_col: str) -> dict:
+    """Outcome R summary for POSITIVE/NEGATIVE/NEUTRAL label buckets.
+
+    `merged` must contain `label_col` plus `_net_r`/`_net_pnl` columns left
+    joined from the trade ledger (NaN for signals that were not traded).
+    """
+    out = {}
+    has_r = "_net_r" in merged.columns
+    has_pnl = "_net_pnl" in merged.columns
+    for bucket in QUALITY_BUCKETS:
+        sub = merged[merged[label_col] == bucket]
+        n = int(len(sub))
+        if has_r:
+            r_vals = pd.to_numeric(sub["_net_r"], errors="coerce")
+            traded = sub[r_vals.notna()]
+            r_valid = r_vals.dropna()
+            nt = int(len(traded))
+            avg_r = float(r_valid.mean()) if nt else None
+            total_r = float(r_valid.sum()) if nt else None
+            win_rate = (float((r_valid > 0).sum()) / nt * 100.0) if nt else None
+            total_pnl = None
+            if has_pnl and nt:
+                pnl_valid = pd.to_numeric(traded["_net_pnl"], errors="coerce").dropna()
+                total_pnl = float(pnl_valid.sum()) if len(pnl_valid) else None
+        else:
+            nt = 0
+            avg_r = total_r = win_rate = total_pnl = None
+        out[bucket] = {
+            "signals": n,
+            "traded": nt,
+            "avg_r": avg_r,
+            "total_r": total_r,
+            "win_rate": win_rate,
+            "total_pnl": total_pnl,
+        }
+    return out
+
+
+def signal_quality_outcome_eval(target_date: date,
+                                window_days: int = QUALITY_EVAL_WINDOW_DAYS) -> dict:
+    """Compare trade outcome R by signal_quality and vol_timing buckets.
+
+    Log-only evaluation: joins each signal row to its trade ledger outcome
+    over the trailing window ending `target_date`. Also reports how many live
+    days with labels have been observed (promotion needs 20-30 live days).
+    """
+    window_start = target_date - timedelta(days=window_days - 1)
+    res = {
+        "window_days": window_days,
+        "window_start": window_start,
+        "min_live_days": QUALITY_EVAL_MIN_LIVE_DAYS,
+        "live_days": {},
+        "bucket_stats": {"signal_quality": {"per_tag": {}, "pooled": {}},
+                         "vol_timing_signal": {"per_tag": {}, "pooled": {}}},
+        "per_tag_signal_quality": {},
+        "pooled_signal_quality": {},
+        "per_tag_vol_timing": {},
+        "pooled_vol_timing": {},
+    }
+    pooled_frames = {"signal_quality": [], "vol_timing_signal": []}
+    pooled_dates = {"signal_quality": set(), "vol_timing_signal": set()}
+    for tag in EXPERIMENTS:
+        sig = _read_csv(BASE / f"live_paper_trade_log_{tag}_signals.csv")
+        if sig is None or sig.empty or "signal_id" not in sig.columns:
+            continue
+        trd = _read_csv(BASE / f"live_paper_trade_log_{tag}.csv")
+        sig = sig.copy()
+        if "signal_time" not in sig.columns:
+            continue
+        sig["signal_time"] = pd.to_datetime(sig["signal_time"], errors="coerce")
+        hist = sig[sig["signal_time"].notna()
+                   & (sig["signal_time"].dt.date <= target_date)]
+        if hist.empty:
+            continue
+
+        # Live-day counts across all history up to target_date.
+        for col in ("signal_quality", "vol_timing_signal"):
+            if col not in hist.columns:
+                continue
+            valid = hist[hist[col].notna()
+                         & (hist[col].astype(str).str.strip() != "")]
+            dates = set(valid["signal_time"].dt.date)
+            res["live_days"][f"{tag}:{col}"] = len(dates)
+            pooled_dates[col].update(dates)
+
+        win = hist[hist["signal_time"].dt.date >= window_start].copy()
+        if win.empty:
+            continue
+
+        # Attach trade outcomes (left join; skipped signals stay NaN).
+        if (trd is not None and not trd.empty
+                and "signal_id" in trd.columns):
+            tcols = [c for c in ("signal_id", "net_r", "net_pnl") if c in trd.columns]
+            tsub = trd[tcols].copy()
+            rename = {}
+            if "net_r" in tsub.columns:
+                tsub["net_r"] = pd.to_numeric(tsub["net_r"], errors="coerce")
+                rename["net_r"] = "_net_r"
+            if "net_pnl" in tsub.columns:
+                tsub["net_pnl"] = pd.to_numeric(tsub["net_pnl"], errors="coerce")
+                rename["net_pnl"] = "_net_pnl"
+            tsub = tsub.rename(columns=rename)
+            merged = win.merge(tsub, on="signal_id", how="left")
+        else:
+            merged = win.copy()
+        if "_net_r" not in merged.columns:
+            merged["_net_r"] = float("nan")
+        if "_net_pnl" not in merged.columns:
+            merged["_net_pnl"] = float("nan")
+
+        for col in ("signal_quality", "vol_timing_signal"):
+            if col not in merged.columns:
+                continue
+            valid = merged[merged[col].notna()
+                           & (merged[col].astype(str).str.strip() != "")]
+            if valid.empty:
+                continue
+            stats = _quality_bucket_stats(valid, col)
+            res["bucket_stats"][col]["per_tag"][tag] = stats
+            pooled_frames[col].append(
+                valid[["signal_id", col, "_net_r", "_net_pnl"]])
+
+    for col in ("signal_quality", "vol_timing_signal"):
+        res["live_days"][f"POOLED:{col}"] = len(pooled_dates[col])
+        if pooled_frames[col]:
+            framed = pd.concat(pooled_frames[col], ignore_index=True)
+            res["bucket_stats"][col]["pooled"] = _quality_bucket_stats(
+                framed, col)
+        else:
+            res["bucket_stats"][col]["pooled"] = _quality_bucket_stats(
+                pd.DataFrame(columns=[col, "_net_r", "_net_pnl"]), col)
+        res["per_tag_signal_quality" if col == "signal_quality"
+            else "per_tag_vol_timing"] = res["bucket_stats"][col]["per_tag"]
+        res["pooled_signal_quality" if col == "signal_quality"
+            else "pooled_vol_timing"] = res["bucket_stats"][col]["pooled"]
+    return res
+
+
+def _fmt_bucket_stats(bucket: str, stats: dict) -> str:
+    s = (stats or {}).get(bucket) or {}
+    n = s.get("signals", 0)
+    nt = s.get("traded", 0)
+    if not n:
+        return f"{bucket}: n=0"
+    if nt:
+        return (f"{bucket}: signals={n} traded={nt} "
+                f"avgR={s['avg_r']:+.2f} totalR={s['total_r']:+.2f} "
+                f"WR={s['win_rate']:.0f}%")
+    return f"{bucket}: signals={n} traded=0"
+
+
+def _emit_quality_tables(line, eval_res: dict) -> None:
+    line(f"  Outcome R by bucket (trailing {eval_res['window_days']} days ending target date):")
+    live = eval_res["live_days"]
+    s_live = live.get("POOLED:signal_quality", 0)
+    s_tags = ", ".join(
+        f"{t}={live.get(f'{t}:signal_quality', 0)}" for t in EXPERIMENTS)
+    line(f"    signal_quality live days: POOLED={s_live} "
+         f"(minimum {eval_res['min_live_days']} for promotion review; {s_tags})")
+    for scope, stats in (("POOLED", eval_res["pooled_signal_quality"]),):
+        line(f"    signal_quality {scope}: " + " | ".join(
+            _fmt_bucket_stats(b, stats) for b in QUALITY_BUCKETS))
+    for tag in EXPERIMENTS:
+        stats = eval_res["per_tag_signal_quality"].get(tag)
+        if stats is not None:
+            line(f"    signal_quality {tag}: " + " | ".join(
+                _fmt_bucket_stats(b, stats) for b in QUALITY_BUCKETS))
+
+    v_live = live.get("POOLED:vol_timing_signal", 0)
+    v_tags = ", ".join(
+        f"{t}={live.get(f'{t}:vol_timing_signal', 0)}" for t in EXPERIMENTS)
+    line(f"    vol_timing_signal live days (P2 log-only): POOLED={v_live} "
+         f"(minimum {eval_res['min_live_days']} for promotion review; {v_tags})")
+    line("    vol_timing_signal POOLED: " + " | ".join(
+        _fmt_bucket_stats(b, eval_res["pooled_vol_timing"])
+        for b in QUALITY_BUCKETS))
+    for tag in EXPERIMENTS:
+        stats = eval_res["per_tag_vol_timing"].get(tag)
+        if stats is not None:
+            line(f"    vol_timing_signal {tag}: " + " | ".join(
+                _fmt_bucket_stats(b, stats) for b in QUALITY_BUCKETS))
+
+
 def _signal_quality_summary(target_date: date, line) -> None:
     """Summarize signal_quality labels across all experiments for the date."""
     line("-" * 72)
@@ -880,6 +1069,12 @@ def _signal_quality_summary(target_date: date, line) -> None:
              f"avg score {avg_score:+.2f}")
     if not any_data:
         line("  No signal quality data available today.")
+    line("")
+    try:
+        eval_res = signal_quality_outcome_eval(target_date)
+        _emit_quality_tables(line, eval_res)
+    except Exception as exc:
+        line(f"  Quality outcome evaluation unavailable: {exc}")
     line("")
 
 
@@ -1072,7 +1267,9 @@ def build_report(target_date: date) -> str:
                             "_shadow_hedge_pnl_rupees",
                             "_shadow_hedge_pnl_pct_notional",
                             "_shadow_hedge_entry_verdict",
-                            "_shadow_hedge_close_reason"))]
+                            "_shadow_hedge_close_reason",
+                            "_vol_timing_signal", "_vol_timing_score",
+                            "_vol_timing_reasons"))]
             # Keep only the most informative subset (avoid duplicate suffixes
             # such as dispersion_pct matching both _dispersion_pct and
             # _basis_risk_dispersion_pct).

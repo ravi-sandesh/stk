@@ -50,6 +50,9 @@ WHIPLASH_HIGH_SCORE = 55.0
 OPTION_MOVE_STRADDLE_PCT = 10.0
 OPTION_MOVE_OI_PCT = 10.0
 OPTION_MOVE_SPOT_PCT = 0.5
+VOL_TIMING_RVI_FAVORABLE = 1.0
+VOL_TIMING_RVI_HEADWIND = 0.5
+VOL_TIMING_STRADDLE_MIN_PCT = 1.0
 
 
 def _finite_float(value) -> Optional[float]:
@@ -821,6 +824,60 @@ def classify_gex_regime(gex_proxy_cr) -> str:
     if val < 0:
         return "negative"
     return "neutral"
+
+
+def classify_vol_timing(*, realized_vs_implied=None,
+                        option_straddle_pct=None) -> dict:
+    """Log-only volatility-timing soft signal for long-premium trades.
+
+    Both CE (LONG) and PE (SHORT) breakout trades buy option premium, so the
+    volatility-timing read is direction-agnostic:
+
+      * realized_vs_implied >= 1.0  -> +1 favorable (realized vol is paying
+        for implied/theta)
+      * realized_vs_implied < 0.5   -> -1 headwind (premium decay dominates)
+      * option_straddle_pct >= 1.0% -> +1 favorable (IV not compressed)
+      * option_straddle_pct < 1.0%  -> -1 headwind (low IV / theta drag)
+
+    Returns vol_timing_signal (POSITIVE / NEGATIVE / NEUTRAL), score and
+    reasons. Missing inputs contribute 0 and fail open to NEUTRAL. This is
+    observational only: it is logged on every signal and never gates entries
+    or exits until 20-30 live days validate its buckets.
+    """
+    score = 0
+    reasons: list[str] = []
+
+    rvi = _finite_float(realized_vs_implied)
+    if rvi is not None:
+        if rvi >= VOL_TIMING_RVI_FAVORABLE:
+            score += 1
+            reasons.append("realized_ge_implied(+favorable)")
+        elif rvi < VOL_TIMING_RVI_HEADWIND:
+            score -= 1
+            reasons.append("realized_lt_implied(-headwind)")
+        else:
+            reasons.append("realized_between_0.5_and_1.0(neutral)")
+
+    straddle = _finite_float(option_straddle_pct)
+    if straddle is not None:
+        if straddle >= VOL_TIMING_STRADDLE_MIN_PCT:
+            score += 1
+            reasons.append("straddle_iv_adequate(+favorable)")
+        else:
+            score -= 1
+            reasons.append("straddle_iv_compressed(-headwind)")
+
+    label = "NEUTRAL"
+    if score >= 1:
+        label = "POSITIVE"
+    elif score <= -1:
+        label = "NEGATIVE"
+
+    return {
+        "vol_timing_signal": label,
+        "vol_timing_score": float(score),
+        "vol_timing_reasons": ";".join(reasons) if reasons else "none",
+    }
 
 
 def compute_vix_change_pct(vix_pct=None, prev_close=None) -> Optional[float]:

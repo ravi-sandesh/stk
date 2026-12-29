@@ -721,13 +721,19 @@ def test_reviewed_soft_fields_on_both_bots():
               and fields.get("wick_rejection_ratio") == 0.5
               and fields.get("volume_ratio") == 2.0
               and fields.get("would_pass_second_close") is True
-              and fields.get("would_pass_retest") is True,
+              and fields.get("would_pass_retest") is True
+              and fields.get("vol_timing_signal") == "POSITIVE"
+              and fields.get("vol_timing_score") == 1.0
+              and "straddle_iv_adequate" in str(
+                  fields.get("vol_timing_reasons")),
               str({k: fields.get(k) for k in (
                   "option_pcr_chg", "option_gex_chg_cr", "gex_regime",
                   "vix_change_pct", "vix1d_proxy", "vix1d_source",
                   "vwap_proxy", "vwap_side", "spot_vs_vwap_pct",
                   "wick_rejection_ratio", "volume_ratio",
-                  "would_pass_second_close", "would_pass_retest")}))
+                  "would_pass_second_close", "would_pass_retest",
+                  "vol_timing_signal", "vol_timing_score",
+                  "vol_timing_reasons")}))
         # Daily summary exposes the same fields with the per-index prefix.
         d.soft_signal_latest = {"NIFTY": {
             "wick_rejection_ratio": 0.5, "volume_ratio": 2.0,
@@ -748,7 +754,9 @@ def test_reviewed_soft_fields_on_both_bots():
               and row.get("soft_nifty_wick_rejection_ratio") == 0.5
               and row.get("soft_nifty_volume_ratio") == 2.0
               and row.get("soft_nifty_would_pass_second_close") is True
-              and row.get("soft_nifty_would_pass_retest") is True,
+              and row.get("soft_nifty_would_pass_retest") is True
+              and row.get("soft_nifty_vol_timing_signal") == "POSITIVE"
+              and row.get("soft_nifty_vol_timing_score") == 1.0,
               str({k: row.get(k) for k in (
                   "soft_nifty_option_pcr_chg",
                   "soft_nifty_option_gex_chg_cr",
@@ -759,7 +767,9 @@ def test_reviewed_soft_fields_on_both_bots():
                   "soft_nifty_wick_rejection_ratio",
                   "soft_nifty_volume_ratio",
                   "soft_nifty_would_pass_second_close",
-                  "soft_nifty_would_pass_retest")}))
+                  "soft_nifty_would_pass_retest",
+                  "soft_nifty_vol_timing_signal",
+                  "soft_nifty_vol_timing_score")}))
 
 
 def test_base_option_positioning_port():
@@ -872,6 +882,120 @@ def test_adaptive_body_threshold():
     check("adaptive body disabled returns base", eff == 1.0 and reasons == [])
 
 
+def test_vol_timing_soft_signal():
+    vt = so.classify_vol_timing(realized_vs_implied=1.2, option_straddle_pct=1.5)
+    check("vol timing favorable inputs -> POSITIVE",
+          vt["vol_timing_signal"] == "POSITIVE"
+          and vt["vol_timing_score"] == 2.0
+          and "realized_ge_implied" in vt["vol_timing_reasons"]
+          and "straddle_iv_adequate" in vt["vol_timing_reasons"], str(vt))
+    vt = so.classify_vol_timing(realized_vs_implied=0.3,
+                                option_straddle_pct=0.4)
+    check("vol timing headwind inputs -> NEGATIVE",
+          vt["vol_timing_signal"] == "NEGATIVE"
+          and vt["vol_timing_score"] == -2.0
+          and "realized_lt_implied" in vt["vol_timing_reasons"]
+          and "straddle_iv_compressed" in vt["vol_timing_reasons"], str(vt))
+    vt = so.classify_vol_timing(realized_vs_implied=0.7,
+                                option_straddle_pct=1.2)
+    check("vol timing mixed inputs -> POSITIVE score +1",
+          vt["vol_timing_signal"] == "POSITIVE"
+          and vt["vol_timing_score"] == 1.0, str(vt))
+    vt = so.classify_vol_timing(realized_vs_implied=0.7,
+                                option_straddle_pct=0.4)
+    check("vol timing mixed inputs -> NEGATIVE score -1",
+          vt["vol_timing_signal"] == "NEGATIVE"
+          and vt["vol_timing_score"] == -1.0, str(vt))
+    vt = so.classify_vol_timing(realized_vs_implied=None,
+                                option_straddle_pct=None)
+    check("vol timing missing inputs fail-open NEUTRAL",
+          vt["vol_timing_signal"] == "NEUTRAL"
+          and vt["vol_timing_score"] == 0.0
+          and vt["vol_timing_reasons"] == "none", str(vt))
+    vt = so.classify_vol_timing(realized_vs_implied=1.0,
+                                option_straddle_pct=1.0)
+    check("vol timing threshold boundaries inclusive favorable",
+          vt["vol_timing_signal"] == "POSITIVE"
+          and vt["vol_timing_score"] == 2.0, str(vt))
+
+
+def test_backtest_short_simulation():
+    import numpy as np
+    from backtest_breadth_2y import simulate_trade
+
+    def _sim(side, bars, *, target=0.30, scale=0.20):
+        # bars are the post-signal bars as (high, low, close) tuples; prepend
+        # the signal bar itself (not traded by simulate_trade).
+        highs = [100.0] + [b[0] for b in bars]
+        lows = [100.0] + [b[1] for b in bars]
+        closes = [100.0] + [b[2] for b in bars]
+        idx = pd.date_range("2026-12-01 10:00", periods=len(highs),
+                            freq="15min")
+        df = pd.DataFrame({"High": highs, "Low": lows, "Close": closes},
+                          index=idx)
+        sig = {"side": side, "entry_spot": 100.0, "datetime": idx[0]}
+        return simulate_trade(df, sig, len(df) - 1, 60.0, 0.08,
+                              target, scale, 0.5)
+
+    out = _sim(1, [(110.0, 100.0, 105.0)], scale=0.0)
+    check("backtest LONG target on High", out["exit"] == "TARGET"
+          and abs(out["r"] - 3.75) < 1e-9, str(out))
+    out = _sim(1, [(101.0, 98.5, 99.0)], scale=0.0)
+    check("backtest LONG stop on Low", out["exit"] == "STOP"
+          and abs(out["r"] + 1.0) < 1e-9, str(out))
+
+    out = _sim(-1, [(100.0, 90.0, 95.0)], scale=0.0)
+    check("backtest SHORT target on Low", out["exit"] == "TARGET"
+          and abs(out["r"] - 3.75) < 1e-9 and out["mfe"] > 0, str(out))
+    out = _sim(-1, [(102.0, 99.0, 101.0)], scale=0.0)
+    check("backtest SHORT stop on High", out["exit"] == "STOP"
+          and abs(out["r"] + 1.0) < 1e-9, str(out))
+    out = _sim(-1, [(100.0, 99.7, 100.0), (100.5, 99.9, 100.2)],
+               target=0.50, scale=0.10)
+    check("backtest SHORT scale then SCALED_SL",
+          out["exit"] == "SCALED_SL" and out["scaled"] is True
+          and abs(out["r"] - 0.3125) < 1e-9, str(out))
+    out = _sim(-1, [(100.05, 99.8, 99.9), (100.0, 99.8, 99.9)])
+    check("backtest SHORT EOD close move",
+          out["exit"] == "EOD" and abs(out["r"] - 0.75) < 1e-9, str(out))
+
+
+def test_daily_report_quality_helpers():
+    import daily_report as dr
+    sig = pd.DataFrame({
+        "signal_id": ["s1", "s2", "s3", "s4"],
+        "signal_quality": ["POSITIVE", "POSITIVE", "NEGATIVE", "NEUTRAL"],
+    })
+    trd = pd.DataFrame({
+        "signal_id": ["s1", "s2", "s3"],
+        "net_r": [2.0, -1.0, -1.0],
+        "net_pnl": [2000.0, -1000.0, -1000.0],
+        "outcome": ["TARGET", "STOP", "STOP"],
+    })
+    merged = sig.merge(
+        trd.rename(columns={"net_r": "_net_r", "net_pnl": "_net_pnl",
+                            "outcome": "_outcome"}),
+        on="signal_id", how="left")
+    stats = dr._quality_bucket_stats(merged, "signal_quality")
+    check("quality bucket stats POSITIVE",
+          stats["POSITIVE"]["signals"] == 2
+          and stats["POSITIVE"]["traded"] == 2
+          and abs(stats["POSITIVE"]["avg_r"] - 0.5) < 1e-9
+          and abs(stats["POSITIVE"]["total_r"] - 1.0) < 1e-9
+          and abs(stats["POSITIVE"]["win_rate"] - 50.0) < 1e-9,
+          str(stats.get("POSITIVE")))
+    check("quality bucket stats NEGATIVE",
+          stats["NEGATIVE"]["signals"] == 1
+          and stats["NEGATIVE"]["traded"] == 1
+          and abs(stats["NEGATIVE"]["avg_r"] + 1.0) < 1e-9,
+          str(stats.get("NEGATIVE")))
+    check("quality bucket stats NEUTRAL untraded",
+          stats["NEUTRAL"]["signals"] == 1
+          and stats["NEUTRAL"]["traded"] == 0
+          and stats["NEUTRAL"]["avg_r"] is None,
+          str(stats.get("NEUTRAL")))
+
+
 def main():
     test_option_movement_and_flow()
     test_basis_arbitrage()
@@ -885,6 +1009,9 @@ def main():
     test_reviewed_soft_fields_on_both_bots()
     test_base_option_positioning_port()
     test_adaptive_body_threshold()
+    test_vol_timing_soft_signal()
+    test_backtest_short_simulation()
+    test_daily_report_quality_helpers()
     if FAILS:
         print(f"\n{len(FAILS)} FAILED: {FAILS}")
         return 1

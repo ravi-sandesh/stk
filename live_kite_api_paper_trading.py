@@ -107,6 +107,7 @@ from constituent_impact import (fetch_constituent_impacts,
                                  format_constituent_impact,
                                  fetch_constituent_breakouts)
 from soft_observability import (classify_gex_regime,
+                                classify_vol_timing,
                                 close_shadow_hedge,
                                 compute_basis_arbitrage,
                                 compute_confirmation_flags,
@@ -5346,6 +5347,17 @@ class LivePaperTrader:
                 if div in ("option_bullish_basket_weak",
                            "option_bearish_basket_strong"):
                     alerts.append(div)
+            # P2 volatility-timing soft signal for long-premium entries
+            # (log-only; never gates or alters any order).
+            vt = classify_vol_timing(
+                realized_vs_implied=arb.get("realized_vs_implied_ratio"),
+                option_straddle_pct=(
+                    arb.get("option_straddle_pct")
+                    if arb.get("option_straddle_pct") is not None
+                    else (pos.get("atm_straddle_pct")
+                          if isinstance(pos, dict) else None)),
+            )
+            out.update(vt)
             hedge = self.basket_hedge_latest.get(index) or {}
             if hedge:
                 out.update({
@@ -5623,6 +5635,18 @@ class LivePaperTrader:
                     "option_vs_basket_divergence")
                 row[f"soft_{key}_realized_vs_implied_ratio"] = arb.get(
                     "realized_vs_implied_ratio")
+                vt = classify_vol_timing(
+                    realized_vs_implied=arb.get("realized_vs_implied_ratio"),
+                    option_straddle_pct=(
+                        pos.get("atm_straddle_pct")
+                        if isinstance(pos, dict) and pos.get("atm_straddle_pct") is not None
+                        else arb.get("option_straddle_pct")))
+                row[f"soft_{key}_vol_timing_signal"] = vt.get(
+                    "vol_timing_signal")
+                row[f"soft_{key}_vol_timing_score"] = vt.get(
+                    "vol_timing_score")
+                row[f"soft_{key}_vol_timing_reasons"] = vt.get(
+                    "vol_timing_reasons")
                 hedge = self.basket_hedge_latest.get(index) or {}
                 row[f"soft_{key}_basket_signal"] = hedge.get("basket_signal")
                 row[f"soft_{key}_hedge_instrument"] = hedge.get(
