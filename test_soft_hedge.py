@@ -996,6 +996,64 @@ def test_daily_report_quality_helpers():
           str(stats.get("NEUTRAL")))
 
 
+def test_daily_report_market_retrospective():
+    import daily_report as dr
+
+    bars = pd.DataFrame({
+        "bar_start": pd.to_datetime([
+            "2026-12-29 09:15", "2026-12-29 09:30", "2026-12-29 09:45",
+            "2026-12-29 10:00", "2026-12-29 10:15"]),
+        "open": [100.5, 100.5, 100.0, 99.0, 97.5],
+        "high": [101.0, 101.0, 100.2, 99.2, 97.8],
+        "low": [99.8, 99.5, 98.8, 96.5, 96.0],
+        "close": [100.5, 100.0, 99.0, 97.0, 96.5],
+    })
+    cands = dr._scan_mc_breakdown(bars, "NIFTY")
+    short = [c for c in cands if c["side"] == "SHORT"]
+    check("retro mc breakdown detects short",
+          len(short) == 1 and short[0]["template"] == "mc_breakdown"
+          and short[0]["entry"] == 99.0 and short[0]["stop"] == 101.0,
+          str(short))
+    check("retro mc breakdown computes EOD move/R",
+          abs(short[0]["move_pts"] - 2.5) < 1e-9
+          and abs(short[0]["r_multiple"] - 1.25) < 1e-9,
+          str(short[0]))
+
+    stop_bars = pd.DataFrame({
+        "bar_start": pd.to_datetime(["2026-12-29 09:15", "2026-12-29 09:30"]),
+        "open": [100.0, 100.0], "high": [100.5, 103.0],
+        "low": [99.5, 99.0], "close": [100.0, 102.0],
+    })
+    stopped = dr._eval_retro_trade(stop_bars, "NIFTY", "test", "SHORT", 0, 102.0)
+    check("retro stop hits and returns -1R",
+          stopped is not None and stopped["exit_reason"] == "STOP"
+          and abs(stopped["r_multiple"] + 1.0) < 1e-9,
+          str(stopped))
+
+    stats = dr._retro_session_stats(bars, 100.0)
+    check("retro session gap/range stats",
+          abs(stats["gap_pct"] - 0.5) < 1e-9
+          and abs(stats["range_pts"] - 5.0) < 1e-9
+          and stats["high_time"].strftime("%H:%M") == "09:15",
+          str(stats))
+
+    top_cands = [
+        {"index": "BANKNIFTY", "template": "mc_breakdown", "side": "SHORT",
+         "move_pct": 2.0, "r_multiple": 2.0, "move_pts": 2.0},
+        {"index": "BANKNIFTY", "template": "opening_range", "side": "SHORT",
+         "move_pct": 1.8, "r_multiple": 1.8, "move_pts": 1.8},
+        {"index": "NIFTY", "template": "mc_breakdown", "side": "SHORT",
+         "move_pct": 1.5, "r_multiple": 1.5, "move_pts": 1.5},
+    ]
+    top = dr._pick_top_retro_opportunities(top_cands, 2)
+    check("retro top2 prefers distinct indices",
+          len(top) == 2 and {c["index"] for c in top} == {"BANKNIFTY", "NIFTY"},
+          str([(c["index"], c["move_pct"]) for c in top]))
+    suggestion = dr._retro_strategy_suggestion(short[0])
+    check("retro suggestion is paper-only",
+          "paper-only" in suggestion.lower(), suggestion)
+
+
 def main():
     test_option_movement_and_flow()
     test_basis_arbitrage()
@@ -1012,6 +1070,7 @@ def main():
     test_vol_timing_soft_signal()
     test_backtest_short_simulation()
     test_daily_report_quality_helpers()
+    test_daily_report_market_retrospective()
     if FAILS:
         print(f"\n{len(FAILS)} FAILED: {FAILS}")
         return 1

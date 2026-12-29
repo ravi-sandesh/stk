@@ -1078,6 +1078,474 @@ def _signal_quality_summary(target_date: date, line) -> None:
     line("")
 
 
+RETRO_GAP_MIN_PCT = 0.10
+
+
+def _load_day_ohlc(target_date: date) -> dict:
+    """Load target-date 15m OHLC bars per index from the first experiment log
+    that has that day, plus the prior available close from the same file.
+
+    Only OHLC bars are used; experiment signals and trades are ignored so the
+    retrospective is independent of what our strategies captured.
+    """
+    out = {}
+    for tag in EXPERIMENTS:
+        path = BASE / f"live_paper_trade_log_{tag}_ohlc.csv"
+        df = _read_csv(path)
+        if df is None or df.empty:
+            continue
+        needed = {"index", "bar_start", "open", "high", "low", "close"}
+        if not needed.issubset(df.columns):
+            continue
+        df = df.copy()
+        df["bar_start"] = pd.to_datetime(df["bar_start"], errors="coerce")
+        for col in ("open", "high", "low", "close"):
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        df = df.dropna(subset=["bar_start", "open", "high", "low", "close"])
+        df = df.sort_values(["index", "bar_start"]).drop_duplicates(
+            ["index", "bar_start"], keep="last")
+        for idx in df["index"].dropna().unique():
+            idx = str(idx)
+            if idx in out:
+                continue
+            g = df[df["index"].astype(str) == idx]
+            day = g[g["bar_start"].dt.date == target_date]
+            if day.empty:
+                continue
+            prior = g[g["bar_start"].dt.date < target_date]
+            prev_close = float(prior["close"].iloc[-1]) if not prior.empty else None
+            out[idx] = {
+                "source": tag,
+                "bars": day.sort_values("bar_start").reset_index(drop=True),
+                "prev_close": prev_close,
+            }
+    return out
+
+
+def _retro_session_stats(bars: pd.DataFrame, prev_close: Optional[float]) -> dict:
+    """Summarize the day's tape from 15m OHLC bars only."""
+    first = bars.iloc[0]
+    last = bars.iloc[-1]
+    op = float(first["open"])
+    cl = float(last["close"])
+    hi = float(bars["high"].max())
+    lo = float(bars["low"].min())
+    hi_idx = int(bars["high"].idxmax())
+    lo_idx = int(bars["low"].idxmin())
+    rng = hi - lo
+    gap_pct = ((op / prev_close - 1.0) * 100.0
+               if prev_close not in (None, 0) and pd.notna(prev_close) else None)
+    day_chg_pct = ((cl / prev_close - 1.0) * 100.0
+                   if prev_close not in (None, 0) and pd.notna(prev_close) else None)
+    open_close_pct = ((cl / op - 1.0) * 100.0) if op else None
+    typical = (bars["high"] + bars["low"] + bars["close"]) / 3.0
+    if "volume" in bars.columns and float(bars["volume"].fillna(0).sum()) > 0:
+        vol = bars["volume"].fillna(0)
+        vwap = float((typical * vol).sum() / vol.sum())
+        vwap_kind = "volume-weighted VWAP"
+    else:
+        vwap = float(typical.mean())
+        vwap_kind = "equal-weight VWAP proxy (no volume)"
+    close_loc = ((cl - lo) / rng * 100.0) if rng > 0 else 50.0
+    return {
+        "open": op,
+        "high": hi,
+        "high_time": bars.loc[hi_idx, "bar_start"],
+        "low": lo,
+        "low_time": bars.loc[lo_idx, "bar_start"],
+        "close": cl,
+        "prev_close": prev_close,
+        "gap_pct": gap_pct,
+        "day_chg_pct": day_chg_pct,
+        "open_close_pct": open_close_pct,
+        "range_pts": rng,
+        "range_pct": (rng / op * 100.0) if op else None,
+        "close_location_pct": close_loc,
+        "vwap": vwap,
+        "vwap_kind": vwap_kind,
+        "bars": len(bars),
+        "first_bar": first["bar_start"],
+        "last_bar": last["bar_start"],
+    }
+
+
+def _eval_retro_trade(bars: pd.DataFrame, index: str, template: str,
+                      side: str, signal_idx: int, stop: float,
+                      note: str = "") -> Optional[dict]:
+    """Evaluate a mechanical hindsight trade: signal on closed bar, entry at
+    next bar open, stop intraday, otherwise exit at session close."""
+    entry_idx = signal_idx + 1
+    if entry_idx >= len(bars):
+        return None
+    entry = float(bars.iloc[entry_idx]["open"])
+    if not pd.notna(entry) or not pd.notna(stop):
+        return None
+    direction = 1 if side == "LONG" else -1
+    risk = (entry - stop) if direction > 0 else (stop - entry)
+    if risk <= 0:
+        return None
+
+    mfe = 0.0
+    mae = 0.0
+    exit_price = None
+    exit_time = None
+    exit_reason = None
+    for j in range(entry_idx, len(bars)):
+        row = bars.iloc[j]
+        hi = float(row["high"])
+        lo = float(row["low"])
+        if direction > 0:
+            mfe = max(mfe, hi - entry)
+            mae = max(mae, entry - lo)
+            if lo <= stop:
+                exit_price = stop
+                exit_time = row["bar_start"]
+                exit_reason = "STOP"
+                break
+        else:
+            mfe = max(mfe, entry - lo)
+            mae = max(mae, hi - entry)
+            if hi >= stop:
+                exit_price = stop
+                exit_time = row["bar_start"]
+                exit_reason = "STOP"
+                break
+    if exit_price is None:
+        last = bars.iloc[-1]
+        exit_price = float(last["close"])
+        exit_time = last["bar_start"]
+        exit_reason = "EOD"
+
+    move = (exit_price - entry) * direction
+    return {
+        "index": index,
+        "template": template,
+        "side": side,
+        "signal_time": bars.loc[signal_idx, "bar_start"],
+        "entry_time": bars.loc[entry_idx, "bar_start"],
+        "entry": entry,
+        "stop": float(stop),
+        "exit": float(exit_price),
+        "exit_time": exit_time,
+        "exit_reason": exit_reason,
+        "risk_pts": float(risk),
+        "move_pts": float(move),
+        "move_pct": float(move / entry * 100.0),
+        "r_multiple": float(move / risk),
+        "mfe_pts": float(mfe),
+        "mae_pts": float(mae),
+        "note": note,
+    }
+
+
+def _scan_gap_fade(bars: pd.DataFrame, prev_close: Optional[float],
+                   index: str) -> list:
+    """Failed gap-up short / failed gap-down long on first 15m close back
+    through the day's open; stop beyond the morning extreme so far."""
+    if prev_close in (None, 0) or pd.isna(prev_close) or len(bars) < 2:
+        return []
+    op = float(bars.iloc[0]["open"])
+    gap_pct = (op / prev_close - 1.0) * 100.0
+    out = []
+    if gap_pct >= RETRO_GAP_MIN_PCT:
+        sig = None
+        for i in range(len(bars)):
+            if float(bars.iloc[i]["close"]) < op:
+                sig = i
+                break
+        if sig is not None and sig + 1 < len(bars):
+            stop = float(bars["high"].iloc[:sig + 1].max())
+            c = _eval_retro_trade(
+                bars, index, "gap_fade", "SHORT", sig, stop,
+                f"gap up {gap_pct:+.2f}% then close below day open {op:.2f}")
+            if c:
+                out.append(c)
+    elif gap_pct <= -RETRO_GAP_MIN_PCT:
+        sig = None
+        for i in range(len(bars)):
+            if float(bars.iloc[i]["close"]) > op:
+                sig = i
+                break
+        if sig is not None and sig + 1 < len(bars):
+            stop = float(bars["low"].iloc[:sig + 1].min())
+            c = _eval_retro_trade(
+                bars, index, "gap_fade", "LONG", sig, stop,
+                f"gap down {gap_pct:+.2f}% then close above day open {op:.2f}")
+            if c:
+                out.append(c)
+    return out
+
+
+def _scan_mc_breakdown(bars: pd.DataFrame, index: str) -> list:
+    """First 15m close beyond the 09:30 bar's high/low (mother-candle style),
+    with no EMA/trend gate; stop beyond the session extreme so far."""
+    mc_idx = None
+    for i in range(len(bars)):
+        ts = pd.Timestamp(bars.iloc[i]["bar_start"])
+        if ts.strftime("%H:%M") == "09:30":
+            mc_idx = i
+            break
+    if mc_idx is None or mc_idx + 1 >= len(bars):
+        return []
+    mc_high = float(bars.iloc[mc_idx]["high"])
+    mc_low = float(bars.iloc[mc_idx]["low"])
+    out = []
+    for side, level in (("SHORT", mc_low), ("LONG", mc_high)):
+        sig = None
+        for i in range(mc_idx + 1, len(bars) - 1):
+            close = float(bars.iloc[i]["close"])
+            if (side == "SHORT" and close < level) or (
+                    side == "LONG" and close > level):
+                sig = i
+                break
+        if sig is None:
+            continue
+        if side == "SHORT":
+            stop = float(bars["high"].iloc[:sig + 1].max())
+        else:
+            stop = float(bars["low"].iloc[:sig + 1].min())
+        c = _eval_retro_trade(
+            bars, index, "mc_breakdown", side, sig, stop,
+            f"first close {'below' if side == 'SHORT' else 'above'} "
+            f"09:30 bar {'low' if side == 'SHORT' else 'high'} {level:.2f}")
+        if c:
+            out.append(c)
+    return out
+
+
+def _scan_opening_range(bars: pd.DataFrame, index: str) -> list:
+    """First 15m close outside the first 30m opening range (09:15-09:45),
+    evaluated separately for long breakout and short breakdown."""
+    if len(bars) < 4:
+        return []
+    or_high = float(bars["high"].iloc[:2].max())
+    or_low = float(bars["low"].iloc[:2].min())
+    out = []
+    for side in ("LONG", "SHORT"):
+        sig = None
+        for i in range(2, len(bars) - 1):
+            close = float(bars.iloc[i]["close"])
+            if (side == "LONG" and close > or_high) or (
+                    side == "SHORT" and close < or_low):
+                sig = i
+                break
+        if sig is None:
+            continue
+        stop = or_low if side == "LONG" else or_high
+        c = _eval_retro_trade(
+            bars, index, "opening_range", side, sig, stop,
+            f"30m range {or_low:.2f}-{or_high:.2f} breakout")
+        if c:
+            out.append(c)
+    return out
+
+
+def _scan_gap_continuation(bars: pd.DataFrame, prev_close: Optional[float],
+                           index: str) -> list:
+    """Gap-and-go continuation: gap holds above/below day open in the first
+    30m, then first close beyond the opening range; stop at opposite OR side."""
+    if (prev_close in (None, 0) or pd.isna(prev_close) or len(bars) < 4):
+        return []
+    op = float(bars.iloc[0]["open"])
+    gap_pct = (op / prev_close - 1.0) * 100.0
+    or_high = float(bars["high"].iloc[:2].max())
+    or_low = float(bars["low"].iloc[:2].min())
+    out = []
+    if gap_pct >= RETRO_GAP_MIN_PCT and float(bars["low"].iloc[:2].min()) >= op:
+        side, level, stop = "LONG", or_high, or_low
+    elif gap_pct <= -RETRO_GAP_MIN_PCT and float(bars["high"].iloc[:2].max()) <= op:
+        side, level, stop = "SHORT", or_low, or_high
+    else:
+        return []
+    sig = None
+    for i in range(2, len(bars) - 1):
+        close = float(bars.iloc[i]["close"])
+        if (side == "LONG" and close > level) or (
+                side == "SHORT" and close < level):
+            sig = i
+            break
+    if sig is not None:
+        c = _eval_retro_trade(
+            bars, index, "gap_continuation", side, sig, stop,
+            f"gap {gap_pct:+.2f}% held opening 30m, then broke "
+            f"{'above' if side == 'LONG' else 'below'} OR")
+        if c:
+            out.append(c)
+    return out
+
+
+def _pick_top_retro_opportunities(candidates: list, k: int = 2) -> list:
+    """Pick up to k hindsight opportunities, preferring distinct indices and
+    positive EOD moves. Falls back to other templates if fewer indices exist."""
+    if not candidates:
+        return []
+    positive = [c for c in candidates if c["move_pts"] > 0]
+    pool = positive if positive else list(candidates)
+    ordered = sorted(pool, key=lambda c: (c["move_pct"], c["r_multiple"]),
+                     reverse=True)
+    if positive:
+        best_by_index = {}
+        for c in ordered:
+            if c["index"] not in best_by_index:
+                best_by_index[c["index"]] = c
+        top = sorted(best_by_index.values(),
+                     key=lambda c: (c["move_pct"], c["r_multiple"]),
+                     reverse=True)[:k]
+    else:
+        top = ordered[:k]
+    if len(top) < k:
+        chosen = {(c["index"], c["template"], c["side"]) for c in top}
+        for c in ordered:
+            if len(top) >= k:
+                break
+            key = (c["index"], c["template"], c["side"])
+            if key not in chosen:
+                top.append(c)
+                chosen.add(key)
+    return top
+
+
+def _retro_strategy_suggestion(c: dict) -> str:
+    t = c["template"]
+    side = c["side"]
+    if t == "gap_fade" and side == "SHORT":
+        return (
+            "Failed gap-up fade short (paper-only candidate): when the index gaps "
+            f">= {RETRO_GAP_MIN_PCT:.2f}% and a 15m bar closes back below the day "
+            "open, short next bar open with stop above the morning high so far; "
+            "hold to close or trail after 1R. Do not gate by lagging EMA50.")
+    if t == "gap_fade" and side == "LONG":
+        return (
+            "Failed gap-down fade long (paper-only candidate): when the index gaps "
+            f"down >= {RETRO_GAP_MIN_PCT:.2f}% and a 15m bar closes back above "
+            "the day open, go long next bar open with stop below the morning low "
+            "so far; hold to close or trail after 1R. Do not gate by lagging EMA50.")
+    if t == "mc_breakdown":
+        verb = "short" if side == "SHORT" else "long"
+        lvl = "below the 09:30 mother-bar low" if side == "SHORT" else "above the 09:30 mother-bar high"
+        return (
+            f"Morning mother-bar breakdown {verb} (paper-only candidate): first "
+            f"15m close {lvl} ({c['entry_time'].strftime('%H:%M')} entry), no EMA50 "
+            "gate, stop beyond the session extreme so far, hold to close. Use a "
+            "gap/failed-gap regime check instead of a lagging EMA.")
+    if t == "opening_range":
+        verb = "breakout long" if side == "LONG" else "breakdown short"
+        return (
+            f"30-minute opening-range {verb} (paper-only candidate): first 15m "
+            "close outside the 09:15-09:45 range, entry next bar open, stop at "
+            "the opposite range boundary, hold to close.")
+    if t == "gap_continuation":
+        verb = "long" if side == "LONG" else "short"
+        return (
+            f"Gap-and-go {verb} (paper-only candidate): gap >= "
+            f"{RETRO_GAP_MIN_PCT:.2f}% holds above/below day open through the "
+            "first 30m, then first close beyond the opening range; stop at the "
+            "opposite range boundary, hold to close.")
+    return "Mechanical paper-only candidate; backtest before any use."
+
+
+def market_retrospective(target_date: date) -> dict:
+    """Build an independent hindsight market retrospective from 15m OHLC bars.
+
+    Deliberately ignores experiment signals/trades. Opportunity scan is
+    mechanical and underlying-spot only; no option premiums, slippage or costs.
+    """
+    idx_data = _load_day_ohlc(target_date)
+    result = {
+        "available": bool(idx_data),
+        "indices": {},
+        "candidates": [],
+        "top": [],
+        "sources": sorted({v["source"] for v in idx_data.values()}),
+    }
+    for idx in sorted(idx_data):
+        bars = idx_data[idx]["bars"]
+        prev_close = idx_data[idx]["prev_close"]
+        stats = _retro_session_stats(bars, prev_close)
+        result["indices"][idx] = stats
+        cands = []
+        cands.extend(_scan_gap_fade(bars, prev_close, idx))
+        cands.extend(_scan_mc_breakdown(bars, idx))
+        cands.extend(_scan_opening_range(bars, idx))
+        cands.extend(_scan_gap_continuation(bars, prev_close, idx))
+        for c in cands:
+            c["index_stats"] = stats
+        result["candidates"].extend(cands)
+    result["top"] = _pick_top_retro_opportunities(result["candidates"], 2)
+    return result
+
+
+def _print_market_retrospective(target_date: date, line) -> None:
+    line("-" * 72)
+    line("3D. MARKET RETROSPECTIVE (hindsight, independent of captured signals)")
+    line("-" * 72)
+    line("  Reads only 15m OHLC index bars; ignores experiment signals/trades.")
+    line("  Caveat: one-day hindsight on underlying spot points/% only; option")
+    line("  premiums/greeks, bid-ask/slippage and costs are not modeled. Not a")
+    line("  tested strategy and not a basis to change live gates.")
+    retro = market_retrospective(target_date)
+    if not retro["available"]:
+        line("  No 15m OHLC bars recorded for this date; retrospective unavailable.")
+        line("")
+        return
+    line(f"  OHLC source: {', '.join(retro['sources'])}")
+    line("")
+    line("  Session tape:")
+    for idx in sorted(retro["indices"]):
+        s = retro["indices"][idx]
+        gap_txt = f"{s['gap_pct']:+.2f}%" if s["gap_pct"] is not None else "n/a"
+        day_txt = f"{s['day_chg_pct']:+.2f}%" if s["day_chg_pct"] is not None else "n/a"
+        oc_txt = f"{s['open_close_pct']:+.2f}%" if s["open_close_pct"] is not None else "n/a"
+        rng_txt = (f"{s['range_pts']:.2f} ({s['range_pct']:.2f}%)"
+                   if s["range_pct"] is not None else f"{s['range_pts']:.2f}")
+        line(f"    {idx}: prev close {s['prev_close'] if s['prev_close'] is not None else 'n/a'}"
+             f" | gap {gap_txt} | open {s['open']:.2f} | "
+             f"high {s['high']:.2f} @{s['high_time'].strftime('%H:%M')} | "
+             f"low {s['low']:.2f} @{s['low_time'].strftime('%H:%M')} | "
+             f"close {s['close']:.2f}")
+        line(f"      day {day_txt} | open->close {oc_txt} | range {rng_txt} | "
+             f"close location {s['close_location_pct']:.0f}% of range | "
+             f"{s['vwap_kind']} {s['vwap']:.2f}")
+    line("")
+    if not retro["candidates"]:
+        line("  Mechanical opportunity scan: no valid candidate setups detected.")
+    else:
+        line("  Mechanical opportunity scan (signal on bar close, entry next bar")
+        line("  open, stop per setup, otherwise EOD close):")
+        for idx in sorted(retro["indices"]):
+            idx_c = [c for c in retro["candidates"] if c["index"] == idx]
+            if not idx_c:
+                line(f"    {idx}: no candidate triggered")
+                continue
+            for c in sorted(idx_c, key=lambda x: (x["move_pct"], x["r_multiple"]),
+                            reverse=True):
+                line(f"    {idx} {c['template']} {c['side']}: "
+                     f"signal {c['signal_time'].strftime('%H:%M')} -> "
+                     f"entry {c['entry_time'].strftime('%H:%M')} @{c['entry']:.2f} "
+                     f"stop {c['stop']:.2f} -> {c['exit_reason']} @{c['exit']:.2f} "
+                     f"({c['move_pts']:+.2f} pts / {c['move_pct']:+.2f}% / "
+                     f"{c['r_multiple']:+.2f}R; MFE {c['mfe_pts']:.2f}, "
+                     f"MAE {c['mae_pts']:.2f})")
+    line("")
+    if retro["top"]:
+        line("  Top 2 hindsight money-making opportunities & suggested capture:")
+        for i, c in enumerate(retro["top"], 1):
+            line(f"    {i}. {c['index']} {c['template']} {c['side']} "
+                 f"({c['entry_time'].strftime('%H:%M')} @{c['entry']:.2f} -> "
+                 f"{c['exit_reason']} @{c['exit']:.2f}, "
+                 f"{c['move_pct']:+.2f}%, {c['r_multiple']:+.2f}R; "
+                 f"MFE {c['mfe_pts']:.2f}, MAE {c['mae_pts']:.2f})")
+            line(f"       Why: {c['note']}.")
+            line(f"       Suggested strategy (paper-only): "
+                 f"{_retro_strategy_suggestion(c)}")
+        line("  Promotion rule: these are hindsight candidate templates, not live")
+        line("  rules. Backtest across 1-2 years with costs/option premiums and")
+        line("  forward paper-test in a separate arm before touching production.")
+    else:
+        line("  Top 2 hindsight opportunities: none actionable in OHLC scan today.")
+    line("")
+
+
 def fmt_money(x: Optional[float]) -> str:
     if x is None or (isinstance(x, float) and pd.isna(x)):
         return "n/a"
@@ -1361,6 +1829,7 @@ def build_report(target_date: date) -> str:
     scoring.update(score_hard_signals_daily(target_date))
     _print_signal_scoring(scoring, line)
     _signal_quality_summary(target_date, line)
+    _print_market_retrospective(target_date, line)
 
     # ---- Insights ----
     line("-" * 72)
