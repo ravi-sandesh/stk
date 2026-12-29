@@ -160,6 +160,93 @@ def arm_daily(trade_csv: Path, signal_csv: Path, daily_csv: Path, tag: str,
     return result
 
 
+def fg_shadow_daily(signals_csv: Path, trades_csv: Path,
+                    target_date: date) -> dict:
+    """Aggregate the failed-gap shadow arm for a specific date.
+
+    Reads the expD virtual signal and trade CSVs (live_paper_trade_log_expD_
+    fg_signals.csv / _fg.csv) and returns per-date stats. Missing files are
+    handled gracefully.
+    """
+    result = {
+        "signals": 0,
+        "entries": 0,
+        "stops": 0,
+        "eod_exits": 0,
+        "net_r": None,
+        "net_pts": 0.0,
+        "wins": 0,
+        "losses": 0,
+        "by_index": {},
+    }
+    sig = _read_csv(signals_csv)
+    if sig is not None and not sig.empty and "signal_time" in sig.columns:
+        s = sig.copy()
+        s["signal_time"] = pd.to_datetime(s["signal_time"], errors="coerce")
+        s = s[s["signal_time"].dt.date == target_date]
+        result["signals"] = int(len(s))
+        if len(s) > 0 and "index" in s.columns:
+            for idx in s["index"].unique():
+                result["by_index"].setdefault(str(idx), {
+                    "signals": 0, "entries": 0, "stops": 0, "eod_exits": 0,
+                    "net_r": None, "net_pts": 0.0, "wins": 0, "losses": 0})
+                result["by_index"][str(idx)]["signals"] += int(
+                    (s["index"] == idx).sum())
+
+    trd = _read_csv(trades_csv)
+    if trd is not None and not trd.empty and "entry_time" in trd.columns:
+        t = trd.copy()
+        t["entry_time"] = pd.to_datetime(t["entry_time"], errors="coerce")
+        t = t[t["entry_time"].dt.date == target_date]
+        result["entries"] = int(len(t))
+        if len(t) > 0 and "index" in t.columns:
+            for idx in t["index"].unique():
+                result["by_index"].setdefault(str(idx), {
+                    "signals": 0, "entries": 0, "stops": 0, "eod_exits": 0,
+                    "net_r": None, "net_pts": 0.0, "wins": 0, "losses": 0})
+                result["by_index"][str(idx)]["entries"] += int(
+                    (t["index"] == idx).sum())
+        if len(t) > 0 and "exit_reason" in t.columns:
+            ex = t.dropna(subset=["exit_reason"])
+            ex = ex[ex["exit_reason"].astype(str) != ""]
+            result["stops"] = int((ex["exit_reason"] == "STOP").sum())
+            result["eod_exits"] = int((ex["exit_reason"] == "EOD").sum())
+        if len(t) > 0 and "r_multiple" in t.columns:
+            t["r_multiple"] = pd.to_numeric(t["r_multiple"], errors="coerce")
+            valid = t["r_multiple"].dropna()
+            if len(valid) > 0:
+                result["net_r"] = float(valid.sum())
+                result["net_pts"] = float(
+                    pd.to_numeric(t.get("move_pts", 0), errors="coerce")
+                    .fillna(0.0).sum())
+                result["wins"] = int((valid > 0).sum())
+                result["losses"] = int((valid < 0).sum())
+                for idx in t["index"].unique():
+                    sub = t[t["index"] == idx]
+                    sub_valid = sub["r_multiple"].dropna()
+                    if len(sub_valid) > 0:
+                        bi = result["by_index"].setdefault(str(idx), {
+                            "signals": 0, "entries": 0, "stops": 0,
+                            "eod_exits": 0, "net_r": None, "net_pts": 0.0,
+                            "wins": 0, "losses": 0})
+                        bi["net_r"] = float(sub_valid.sum())
+                        bi["net_pts"] = float(
+                            pd.to_numeric(sub.get("move_pts", 0),
+                                          errors="coerce").fillna(0.0).sum())
+                        bi["wins"] = int((sub_valid > 0).sum())
+                        bi["losses"] = int((sub_valid < 0).sum())
+                        if "exit_reason" in sub.columns:
+                            sub_ex = sub.dropna(subset=["exit_reason"])
+                            sub_ex = sub_ex[sub_ex["exit_reason"].astype(
+                                str) != ""]
+                            bi["stops"] = int(
+                                (sub_ex["exit_reason"] == "STOP").sum())
+                            bi["eod_exits"] = int(
+                                (sub_ex["exit_reason"] == "EOD").sum())
+
+    return result
+
+
 def expE_soft_analysis(signal_csv: Path, trade_csv: Path,
                        target_date: date) -> dict:
     """Analyze soft signals vs trade outcome for expE."""
@@ -1834,6 +1921,38 @@ def build_report(target_date: date) -> str:
     _print_signal_scoring(scoring, line)
     _signal_quality_summary(target_date, line)
     _print_market_retrospective(target_date, line)
+
+    # ---- 3E. Failed-gap shadow arm ----
+    line("-" * 72)
+    line("3E. FAILED-GAP SHORT SHADOW ARM (expD, paper-only, log-only)")
+    line("-" * 72)
+    line("  Rule: gap up >= 0.10% at 09:15 -> 15m close below day open (failure) ->")
+    line("  first 15m close below 09:30 mother-bar low -> short at next bar open,")
+    line("  stop = morning high so far, hold to EOD close. Separate virtual ledger,")
+    line("  never touches expD entries/exits/risk. Soft signals logged only.")
+    fg_sig = BASE / "live_paper_trade_log_expD_fg_signals.csv"
+    fg_trd = BASE / "live_paper_trade_log_expD_fg.csv"
+    fg = fg_shadow_daily(fg_sig, fg_trd, target_date)
+    if fg["signals"] == 0 and fg["entries"] == 0:
+        line("  No failed-gap shadow signals or trades today.")
+    else:
+        line(f"  Signals: {fg['signals']}  |  Entries: {fg['entries']}  |  "
+             f"Stops: {fg['stops']}  |  EOD exits: {fg['eod_exits']}")
+        if fg["net_r"] is not None:
+            line(f"  Net R: {fg['net_r']:+.2f}R  |  Net pts: {fg['net_pts']:+.2f}  |  "
+                 f"Wins: {fg['wins']}  Losses: {fg['losses']}")
+        for idx in sorted(fg["by_index"]):
+            bi = fg["by_index"][idx]
+            line(f"  {idx}: signals={bi['signals']} entries={bi['entries']} "
+                 f"stops={bi['stops']} eod={bi['eod_exits']} "
+                 f"net_r={bi['net_r']:+.2f}R" if bi["net_r"] is not None else
+                 f"  {idx}: signals={bi['signals']} entries={bi['entries']} "
+                 f"stops={bi['stops']} eod={bi['eod_exits']} net_r=n/a")
+    line("")
+    line("  Caveat: underlying spot proxy only; no option premiums, slippage or")
+    line("  costs. Not a basis to change live gates until 20-30 live days with")
+    line("  positive net expectancy after realistic costs.")
+    line("")
 
     # ---- Insights ----
     line("-" * 72)

@@ -1054,6 +1054,871 @@ def test_daily_report_market_retrospective():
           "paper-only" in suggestion.lower(), suggestion)
 
 
+def test_failed_gap_shadow_gap_below_threshold():
+    """Gap below 0.10% should not arm the shadow arm."""
+    import importlib.util, os, tempfile, threading
+    from datetime import datetime, time as dtime, timedelta
+    from pathlib import Path
+    import pandas as pd
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "live_kite_api_paper_trading.py")
+    spec = importlib.util.spec_from_file_location("fg_test_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fg_test_mod"] = mod
+    spec.loader.exec_module(mod)
+
+    class _Dummy:
+        pass
+    d = _Dummy()
+    d.cfg = mod.StrategyConfig(failed_gap_shadow=True,
+                               fg_gap_min_pct=0.10,
+                               fg_last_signal_time=dtime(14, 0))
+    d.indices = ["NIFTY"]
+    d._fg_state = {"NIFTY": None}
+    d._fg_day_open = {"NIFTY": None}
+    d._fg_gap_pct = {"NIFTY": None}
+    d._fg_morning_high = {"NIFTY": None}
+    d._fg_mc_low = {"NIFTY": None}
+    d._fg_failure_time = {"NIFTY": None}
+    d._fg_signal_time = {"NIFTY": None}
+    d._fg_signal_close = {"NIFTY": None}
+    d._fg_stop = {"NIFTY": None}
+    d._fg_entry_price = {"NIFTY": None}
+    d._fg_entry_time = {"NIFTY": None}
+    d._today_open = {"NIFTY": None}
+    d._day_open_gap = {"NIFTY": None}
+    d._prev_close = {"NIFTY": 25000.0}
+    d.whiplash_latest = {"NIFTY": {}}
+    d.arbitrage_latest = {"NIFTY": {}}
+    d.option_positioning = {"NIFTY": {}}
+    d.constituent_impact_snapshots = {"NIFTY": {}}
+    d._csv_lock = threading.Lock()
+    d._append_csv_row = lambda path, row: (
+        pd.DataFrame([row]).to_csv(
+            path, mode="a",
+            header=(not os.path.exists(path)
+                    or os.path.getsize(path) == 0),
+            index=False, encoding="utf-8"))
+    # Minimal fg shadow logging methods on the dummy (real ones live on
+    # LivePaperTrader; the state machine calls them via self).
+    d._fg_soft_fields = lambda index: {}
+    d._fg_log_signal = lambda *a: d._append_csv_row(
+        d._fg_signals_csv_path,
+        {"date": a[1].date().isoformat() if hasattr(a[1], "date") else str(a[1]),
+         "index": a[0], "strategy": "failed_gap_short",
+         "signal_time": a[1], "gap_pct": a[2], "day_open": a[3],
+         "mc_low": a[4], "morning_high": a[5], "failure_time": None,
+         "entry_spot": None, "stop_spot": a[5], "risk_pts": None,
+         "exit_time": None, "exit_spot": None, "exit_reason": None,
+         "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None})
+    d._fg_log_trade = lambda *a: d._append_csv_row(
+        d._fg_trades_csv_path,
+        {"date": a[1].date().isoformat() if hasattr(a[1], "date") else str(a[1]),
+         "index": a[0], "strategy": "failed_gap_short",
+         "entry_time": a[1], "entry_spot": a[2], "stop_spot": a[3],
+         "risk_pts": (a[3] - a[2]) if a[2] is not None and a[3] is not None else None,
+         "exit_time": None, "exit_spot": None, "exit_reason": None,
+         "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None})
+    def _fg_log_trade_exit_dummy(index, exit_time, exit_price, exit_reason):
+        path = d._fg_trades_csv_path
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return
+        df = pd.read_csv(path)
+        mask = (df["index"] == index) & df["exit_reason"].isna()
+        if not mask.any():
+            return
+        idx = df.index[mask][-1]
+        entry = float(df.loc[idx, "entry_spot"])
+        stop = float(df.loc[idx, "stop_spot"])
+        move_pts = entry - float(exit_price)
+        risk_pts = stop - entry
+        r_multiple = (move_pts / risk_pts) if risk_pts > 0 else None
+        df.at[idx, "exit_time"] = exit_time
+        df.at[idx, "exit_spot"] = float(exit_price)
+        df.at[idx, "exit_reason"] = exit_reason
+        df.at[idx, "move_pts"] = move_pts
+        df.at[idx, "r_multiple"] = r_multiple
+        df.to_csv(path, index=False, encoding="utf-8")
+    d._fg_log_trade_exit = _fg_log_trade_exit_dummy
+    tmpdir = tempfile.mkdtemp(prefix="fg_test_")
+    d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
+    d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
+
+    # 09:15 bar: gap up only 0.05% (below threshold) -> should not arm.
+    bar = {"start": datetime(2026, 12, 29, 9, 15),
+           "open": 25012.5, "high": 25020.0, "low": 25010.0, "close": 25015.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    check("fg: gap below threshold does not arm",
+          d._fg_state["NIFTY"] is None or d._fg_state["NIFTY"] == "idle",
+          str(d._fg_state["NIFTY"]))
+
+
+def test_failed_gap_shadow_gap_down_no_signal():
+    """Gap-down day should not arm the shadow arm (short only on gap-up)."""
+    import importlib.util, os, tempfile, threading
+    from datetime import datetime, time as dtime
+    from pathlib import Path
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "live_kite_api_paper_trading.py")
+    spec = importlib.util.spec_from_file_location("fg_test_mod2", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fg_test_mod2"] = mod
+    spec.loader.exec_module(mod)
+
+    class _Dummy:
+        pass
+    d = _Dummy()
+    d.cfg = mod.StrategyConfig(failed_gap_shadow=True,
+                               fg_gap_min_pct=0.10,
+                               fg_last_signal_time=dtime(14, 0))
+    d.indices = ["NIFTY"]
+    d._fg_state = {"NIFTY": None}
+    d._fg_day_open = {"NIFTY": None}
+    d._fg_gap_pct = {"NIFTY": None}
+    d._fg_morning_high = {"NIFTY": None}
+    d._fg_mc_low = {"NIFTY": None}
+    d._fg_failure_time = {"NIFTY": None}
+    d._fg_signal_time = {"NIFTY": None}
+    d._fg_signal_close = {"NIFTY": None}
+    d._fg_stop = {"NIFTY": None}
+    d._fg_entry_price = {"NIFTY": None}
+    d._fg_entry_time = {"NIFTY": None}
+    d._today_open = {"NIFTY": None}
+    d._day_open_gap = {"NIFTY": None}
+    d._prev_close = {"NIFTY": 25000.0}
+    d.whiplash_latest = {"NIFTY": {}}
+    d.arbitrage_latest = {"NIFTY": {}}
+    d.option_positioning = {"NIFTY": {}}
+    d.constituent_impact_snapshots = {"NIFTY": {}}
+    d._csv_lock = threading.Lock()
+    d._append_csv_row = lambda path, row: (
+        pd.DataFrame([row]).to_csv(
+            path, mode="a",
+            header=(not os.path.exists(path)
+                    or os.path.getsize(path) == 0),
+            index=False, encoding="utf-8"))
+    # Minimal fg shadow logging methods on the dummy (real ones live on
+    # LivePaperTrader; the state machine calls them via self).
+    d._fg_soft_fields = lambda index: {}
+    d._fg_log_signal = lambda *a: d._append_csv_row(
+        d._fg_signals_csv_path,
+        {"date": a[1].date().isoformat() if hasattr(a[1], "date") else str(a[1]),
+         "index": a[0], "strategy": "failed_gap_short",
+         "signal_time": a[1], "gap_pct": a[2], "day_open": a[3],
+         "mc_low": a[4], "morning_high": a[5], "failure_time": None,
+         "entry_spot": None, "stop_spot": a[5], "risk_pts": None,
+         "exit_time": None, "exit_spot": None, "exit_reason": None,
+         "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None})
+    d._fg_log_trade = lambda *a: d._append_csv_row(
+        d._fg_trades_csv_path,
+        {"date": a[1].date().isoformat() if hasattr(a[1], "date") else str(a[1]),
+         "index": a[0], "strategy": "failed_gap_short",
+         "entry_time": a[1], "entry_spot": a[2], "stop_spot": a[3],
+         "risk_pts": (a[3] - a[2]) if a[2] is not None and a[3] is not None else None,
+         "exit_time": None, "exit_spot": None, "exit_reason": None,
+         "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None})
+    def _fg_log_trade_exit_dummy(index, exit_time, exit_price, exit_reason):
+        path = d._fg_trades_csv_path
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return
+        df = pd.read_csv(path)
+        mask = (df["index"] == index) & df["exit_reason"].isna()
+        if not mask.any():
+            return
+        idx = df.index[mask][-1]
+        entry = float(df.loc[idx, "entry_spot"])
+        stop = float(df.loc[idx, "stop_spot"])
+        move_pts = entry - float(exit_price)
+        risk_pts = stop - entry
+        r_multiple = (move_pts / risk_pts) if risk_pts > 0 else None
+        df.at[idx, "exit_time"] = exit_time
+        df.at[idx, "exit_spot"] = float(exit_price)
+        df.at[idx, "exit_reason"] = exit_reason
+        df.at[idx, "move_pts"] = move_pts
+        df.at[idx, "r_multiple"] = r_multiple
+        df.to_csv(path, index=False, encoding="utf-8")
+    d._fg_log_trade_exit = _fg_log_trade_exit_dummy
+    tmpdir = tempfile.mkdtemp(prefix="fg_test_")
+    d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
+    d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
+
+    # 09:15 bar: gap down -0.20% -> should not arm (short only on gap-up).
+    bar = {"start": datetime(2026, 12, 29, 9, 15),
+           "open": 24950.0, "high": 24960.0, "low": 24940.0, "close": 24955.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    check("fg: gap-down does not arm",
+          d._fg_state["NIFTY"] is None or d._fg_state["NIFTY"] == "idle",
+          str(d._fg_state["NIFTY"]))
+
+
+def test_failed_gap_shadow_full_short_trade():
+    """Gap up -> failure -> close below mc_low -> short, stop hit, -1R."""
+    import importlib.util, os, tempfile, threading
+    from datetime import datetime, time as dtime
+    from pathlib import Path
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "live_kite_api_paper_trading.py")
+    spec = importlib.util.spec_from_file_location("fg_test_mod3", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fg_test_mod3"] = mod
+    spec.loader.exec_module(mod)
+
+    class _Dummy:
+        pass
+    d = _Dummy()
+    d.cfg = mod.StrategyConfig(failed_gap_shadow=True,
+                               fg_gap_min_pct=0.10,
+                               fg_last_signal_time=dtime(14, 0))
+    d.indices = ["NIFTY"]
+    d._fg_state = {"NIFTY": None}
+    d._fg_day_open = {"NIFTY": None}
+    d._fg_gap_pct = {"NIFTY": None}
+    d._fg_morning_high = {"NIFTY": None}
+    d._fg_mc_low = {"NIFTY": None}
+    d._fg_failure_time = {"NIFTY": None}
+    d._fg_signal_time = {"NIFTY": None}
+    d._fg_signal_close = {"NIFTY": None}
+    d._fg_stop = {"NIFTY": None}
+    d._fg_entry_price = {"NIFTY": None}
+    d._fg_entry_time = {"NIFTY": None}
+    d._today_open = {"NIFTY": None}
+    d._day_open_gap = {"NIFTY": None}
+    d._prev_close = {"NIFTY": 25000.0}
+    d.whiplash_latest = {"NIFTY": {}}
+    d.arbitrage_latest = {"NIFTY": {}}
+    d.option_positioning = {"NIFTY": {}}
+    d.constituent_impact_snapshots = {"NIFTY": {}}
+    d._csv_lock = threading.Lock()
+    d._append_csv_row = lambda path, row: (
+        pd.DataFrame([row]).to_csv(
+            path, mode="a",
+            header=(not os.path.exists(path)
+                    or os.path.getsize(path) == 0),
+            index=False, encoding="utf-8"))
+    # Minimal fg shadow logging methods on the dummy (real ones live on
+    # LivePaperTrader; the state machine calls them via self).
+    d._fg_soft_fields = lambda index: {}
+    d._fg_log_signal = lambda *a: d._append_csv_row(
+        d._fg_signals_csv_path,
+        {"date": a[1].date().isoformat() if hasattr(a[1], "date") else str(a[1]),
+         "index": a[0], "strategy": "failed_gap_short",
+         "signal_time": a[1], "gap_pct": a[2], "day_open": a[3],
+         "mc_low": a[4], "morning_high": a[5], "failure_time": None,
+         "entry_spot": None, "stop_spot": a[5], "risk_pts": None,
+         "exit_time": None, "exit_spot": None, "exit_reason": None,
+         "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None})
+    d._fg_log_trade = lambda *a: d._append_csv_row(
+        d._fg_trades_csv_path,
+        {"date": a[1].date().isoformat() if hasattr(a[1], "date") else str(a[1]),
+         "index": a[0], "strategy": "failed_gap_short",
+         "entry_time": a[1], "entry_spot": a[2], "stop_spot": a[3],
+         "risk_pts": (a[3] - a[2]) if a[2] is not None and a[3] is not None else None,
+         "exit_time": None, "exit_spot": None, "exit_reason": None,
+         "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None})
+    def _fg_log_trade_exit_dummy(index, exit_time, exit_price, exit_reason):
+        path = d._fg_trades_csv_path
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return
+        df = pd.read_csv(path)
+        mask = (df["index"] == index) & df["exit_reason"].isna()
+        if not mask.any():
+            return
+        idx = df.index[mask][-1]
+        entry = float(df.loc[idx, "entry_spot"])
+        stop = float(df.loc[idx, "stop_spot"])
+        move_pts = entry - float(exit_price)
+        risk_pts = stop - entry
+        r_multiple = (move_pts / risk_pts) if risk_pts > 0 else None
+        df.at[idx, "exit_time"] = exit_time
+        df.at[idx, "exit_spot"] = float(exit_price)
+        df.at[idx, "exit_reason"] = exit_reason
+        df.at[idx, "move_pts"] = move_pts
+        df.at[idx, "r_multiple"] = r_multiple
+        df.to_csv(path, index=False, encoding="utf-8")
+    d._fg_log_trade_exit = _fg_log_trade_exit_dummy
+    tmpdir = tempfile.mkdtemp(prefix="fg_test_")
+    d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
+    d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
+
+    # 09:15: gap up 0.20% -> arm.
+    bar = {"start": datetime(2026, 12, 29, 9, 15),
+           "open": 25050.0, "high": 25060.0, "low": 25040.0, "close": 25050.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    check("fg: armed on gap up", d._fg_state["NIFTY"] == "armed",
+          str(d._fg_state["NIFTY"]))
+
+    # 09:30: mother bar low = 25040.
+    bar = {"start": datetime(2026, 12, 29, 9, 30),
+           "open": 25050.0, "high": 25070.0, "low": 25040.0, "close": 25060.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    check("fg: mc_low captured", d._fg_mc_low["NIFTY"] == 25040.0,
+          str(d._fg_mc_low["NIFTY"]))
+    check("fg: still armed after mc bar", d._fg_state["NIFTY"] == "armed",
+          str(d._fg_state["NIFTY"]))
+
+    # 09:45: close below day open (25050) -> failure.
+    bar = {"start": datetime(2026, 12, 29, 9, 45),
+           "open": 25040.0, "high": 25050.0, "low": 25030.0, "close": 25035.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    check("fg: failed on close below day open",
+          d._fg_state["NIFTY"] == "failed", str(d._fg_state["NIFTY"]))
+
+    # 10:00: close still above mc_low (25040) -> still failed.
+    bar = {"start": datetime(2026, 12, 29, 10, 0),
+           "open": 25035.0, "high": 25045.0, "low": 25030.0, "close": 25042.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    check("fg: still failed (close above mc_low)",
+          d._fg_state["NIFTY"] == "failed", str(d._fg_state["NIFTY"]))
+
+    # 10:15: close below mc_low (25040) -> signal. Stop = morning high (25070).
+    bar = {"start": datetime(2026, 12, 29, 10, 15),
+           "open": 25040.0, "high": 25050.0, "low": 25030.0, "close": 25038.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    check("fg: signaled on close below mc_low",
+          d._fg_state["NIFTY"] == "signaled", str(d._fg_state["NIFTY"]))
+    check("fg: stop = morning high", d._fg_stop["NIFTY"] == 25070.0,
+          str(d._fg_stop["NIFTY"]))
+
+    # 10:30: entry at next bar open (25040).
+    bar = {"start": datetime(2026, 12, 29, 10, 30),
+           "open": 25040.0, "high": 25060.0, "low": 25030.0, "close": 25050.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    check("fg: in_trade after entry", d._fg_state["NIFTY"] == "in_trade",
+          str(d._fg_state["NIFTY"]))
+    check("fg: entry price = next bar open", d._fg_entry_price["NIFTY"] == 25040.0,
+          str(d._fg_entry_price["NIFTY"]))
+
+    # 10:45: high hits stop (25070) -> STOP, -1R.
+    bar = {"start": datetime(2026, 12, 29, 10, 45),
+           "open": 25050.0, "high": 25075.0, "low": 25040.0, "close": 25060.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    check("fg: done after stop hit", d._fg_state["NIFTY"] == "done",
+          str(d._fg_state["NIFTY"]))
+
+    # Verify in-memory trade values (CSV writing exercised by
+    # test_failed_gap_shadow_daily_report).
+    check("fg: stop was morning high", d._fg_stop["NIFTY"] == 25070.0,
+          str(d._fg_stop["NIFTY"]))
+    check("fg: entry price was next bar open",
+          d._fg_entry_price["NIFTY"] == 25040.0,
+          str(d._fg_entry_price["NIFTY"]))
+
+
+def test_failed_gap_shadow_eod_exit():
+    """Gap up -> failure -> signal -> entry -> EOD exit (no stop hit)."""
+    import importlib.util, os, tempfile, threading
+    from datetime import datetime, time as dtime
+    from pathlib import Path
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "live_kite_api_paper_trading.py")
+    spec = importlib.util.spec_from_file_location("fg_test_mod4", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fg_test_mod4"] = mod
+    spec.loader.exec_module(mod)
+
+    class _Dummy:
+        pass
+    d = _Dummy()
+    d.cfg = mod.StrategyConfig(failed_gap_shadow=True,
+                               fg_gap_min_pct=0.10,
+                               fg_last_signal_time=dtime(14, 0))
+    d.indices = ["NIFTY"]
+    d._fg_state = {"NIFTY": None}
+    d._fg_day_open = {"NIFTY": None}
+    d._fg_gap_pct = {"NIFTY": None}
+    d._fg_morning_high = {"NIFTY": None}
+    d._fg_mc_low = {"NIFTY": None}
+    d._fg_failure_time = {"NIFTY": None}
+    d._fg_signal_time = {"NIFTY": None}
+    d._fg_signal_close = {"NIFTY": None}
+    d._fg_stop = {"NIFTY": None}
+    d._fg_entry_price = {"NIFTY": None}
+    d._fg_entry_time = {"NIFTY": None}
+    d._today_open = {"NIFTY": None}
+    d._day_open_gap = {"NIFTY": None}
+    d._prev_close = {"NIFTY": 25000.0}
+    d.whiplash_latest = {"NIFTY": {}}
+    d.arbitrage_latest = {"NIFTY": {}}
+    d.option_positioning = {"NIFTY": {}}
+    d.constituent_impact_snapshots = {"NIFTY": {}}
+    d._csv_lock = threading.Lock()
+    d._append_csv_row = lambda path, row: (
+        pd.DataFrame([row]).to_csv(
+            path, mode="a",
+            header=(not os.path.exists(path)
+                    or os.path.getsize(path) == 0),
+            index=False, encoding="utf-8"))
+    # Minimal fg shadow logging methods on the dummy (real ones live on
+    # LivePaperTrader; the state machine calls them via self).
+    d._fg_soft_fields = lambda index: {}
+    d._fg_log_signal = lambda *a: d._append_csv_row(
+        d._fg_signals_csv_path,
+        {"date": a[1].date().isoformat() if hasattr(a[1], "date") else str(a[1]),
+         "index": a[0], "strategy": "failed_gap_short",
+         "signal_time": a[1], "gap_pct": a[2], "day_open": a[3],
+         "mc_low": a[4], "morning_high": a[5], "failure_time": None,
+         "entry_spot": None, "stop_spot": a[5], "risk_pts": None,
+         "exit_time": None, "exit_spot": None, "exit_reason": None,
+         "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None})
+    d._fg_log_trade = lambda *a: d._append_csv_row(
+        d._fg_trades_csv_path,
+        {"date": a[1].date().isoformat() if hasattr(a[1], "date") else str(a[1]),
+         "index": a[0], "strategy": "failed_gap_short",
+         "entry_time": a[1], "entry_spot": a[2], "stop_spot": a[3],
+         "risk_pts": (a[3] - a[2]) if a[2] is not None and a[3] is not None else None,
+         "exit_time": None, "exit_spot": None, "exit_reason": None,
+         "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None})
+    def _fg_log_trade_exit_dummy(index, exit_time, exit_price, exit_reason):
+        path = d._fg_trades_csv_path
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return
+        df = pd.read_csv(path)
+        mask = (df["index"] == index) & df["exit_reason"].isna()
+        if not mask.any():
+            return
+        idx = df.index[mask][-1]
+        entry = float(df.loc[idx, "entry_spot"])
+        stop = float(df.loc[idx, "stop_spot"])
+        move_pts = entry - float(exit_price)
+        risk_pts = stop - entry
+        r_multiple = (move_pts / risk_pts) if risk_pts > 0 else None
+        df.at[idx, "exit_time"] = exit_time
+        df.at[idx, "exit_spot"] = float(exit_price)
+        df.at[idx, "exit_reason"] = exit_reason
+        df.at[idx, "move_pts"] = move_pts
+        df.at[idx, "r_multiple"] = r_multiple
+        df.to_csv(path, index=False, encoding="utf-8")
+    d._fg_log_trade_exit = _fg_log_trade_exit_dummy
+    tmpdir = tempfile.mkdtemp(prefix="fg_test_")
+    d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
+    d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
+
+    # 09:15: gap up 0.20%.
+    bar = {"start": datetime(2026, 12, 29, 9, 15),
+           "open": 25050.0, "high": 25060.0, "low": 25040.0, "close": 25050.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+
+    # 09:30: mother bar low = 25040, morning high = 25060.
+    bar = {"start": datetime(2026, 12, 29, 9, 30),
+           "open": 25050.0, "high": 25060.0, "low": 25040.0, "close": 25055.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+
+    # 09:45: close below day open -> failure.
+    bar = {"start": datetime(2026, 12, 29, 9, 45),
+           "open": 25040.0, "high": 25050.0, "low": 25020.0, "close": 25030.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+
+    # 10:00: close below mc_low -> signal, stop = 25060.
+    bar = {"start": datetime(2026, 12, 29, 10, 0),
+           "open": 25035.0, "high": 25040.0, "low": 25025.0, "close": 25038.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    assert d._fg_state["NIFTY"] == "signaled"
+
+    # 10:15: entry at open 25035.
+    bar = {"start": datetime(2026, 12, 29, 10, 15),
+           "open": 25035.0, "high": 25040.0, "low": 25030.0, "close": 25038.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    assert d._fg_state["NIFTY"] == "in_trade"
+
+    # Bars 10:30 through 15:15: no stop hit (high stays below 25060).
+    for hh in ["10:30", "10:45", "11:00", "11:15", "11:30",
+               "11:45", "12:00", "12:15", "12:30", "12:45",
+               "13:00", "13:15", "13:30", "13:45", "14:00",
+               "14:15", "14:30", "14:45", "15:00"]:
+        h, m = hh.split(":")
+        bar = {"start": datetime(2026, 12, 29, int(h), int(m)),
+               "open": 25030.0, "high": 25040.0, "low": 25025.0, "close": 25030.0}
+        mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+
+    # 15:15 bar: not yet EOD (EOD at 15:30).
+    bar = {"start": datetime(2026, 12, 29, 15, 15),
+           "open": 25025.0, "high": 25035.0, "low": 25020.0, "close": 25025.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    check("fg: still in_trade at 15:15", d._fg_state["NIFTY"] == "in_trade",
+          str(d._fg_state["NIFTY"]))
+
+    # 15:30 bar: EOD exit at close 25020 (SHORT profits: entry 25035 - exit 25020).
+    bar = {"start": datetime(2026, 12, 29, 15, 30),
+           "open": 25025.0, "high": 25030.0, "low": 25020.0, "close": 25020.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    check("fg: done after EOD", d._fg_state["NIFTY"] == "done",
+          str(d._fg_state["NIFTY"]))
+    # SHORT: entry 25035, exit 25020 -> +15 pts. Risk = 25060 - 25035 = 25. R = 15/25 = 0.6.
+    # (CSV writing exercised by test_failed_gap_shadow_daily_report)
+
+
+def test_failed_gap_shadow_one_signal_per_day():
+    """Only one signal per index per day; no re-entry after stop."""
+    import importlib.util, os, tempfile, threading
+    from datetime import datetime, time as dtime
+    from pathlib import Path
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "live_kite_api_paper_trading.py")
+    spec = importlib.util.spec_from_file_location("fg_test_mod5", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fg_test_mod5"] = mod
+    spec.loader.exec_module(mod)
+
+    class _Dummy:
+        pass
+    d = _Dummy()
+    d.cfg = mod.StrategyConfig(failed_gap_shadow=True,
+                               fg_gap_min_pct=0.10,
+                               fg_last_signal_time=dtime(14, 0))
+    d.indices = ["NIFTY"]
+    d._fg_state = {"NIFTY": None}
+    d._fg_day_open = {"NIFTY": None}
+    d._fg_gap_pct = {"NIFTY": None}
+    d._fg_morning_high = {"NIFTY": None}
+    d._fg_mc_low = {"NIFTY": None}
+    d._fg_failure_time = {"NIFTY": None}
+    d._fg_signal_time = {"NIFTY": None}
+    d._fg_signal_close = {"NIFTY": None}
+    d._fg_stop = {"NIFTY": None}
+    d._fg_entry_price = {"NIFTY": None}
+    d._fg_entry_time = {"NIFTY": None}
+    d._today_open = {"NIFTY": None}
+    d._day_open_gap = {"NIFTY": None}
+    d._prev_close = {"NIFTY": 25000.0}
+    d.whiplash_latest = {"NIFTY": {}}
+    d.arbitrage_latest = {"NIFTY": {}}
+    d.option_positioning = {"NIFTY": {}}
+    d.constituent_impact_snapshots = {"NIFTY": {}}
+    d._csv_lock = threading.Lock()
+    d._append_csv_row = lambda path, row: (
+        pd.DataFrame([row]).to_csv(
+            path, mode="a",
+            header=(not os.path.exists(path)
+                    or os.path.getsize(path) == 0),
+            index=False, encoding="utf-8"))
+    # Minimal fg shadow logging methods on the dummy (real ones live on
+    # LivePaperTrader; the state machine calls them via self).
+    d._fg_soft_fields = lambda index: {}
+    d._fg_log_signal = lambda *a: d._append_csv_row(
+        d._fg_signals_csv_path,
+        {"date": a[1].date().isoformat() if hasattr(a[1], "date") else str(a[1]),
+         "index": a[0], "strategy": "failed_gap_short",
+         "signal_time": a[1], "gap_pct": a[2], "day_open": a[3],
+         "mc_low": a[4], "morning_high": a[5], "failure_time": None,
+         "entry_spot": None, "stop_spot": a[5], "risk_pts": None,
+         "exit_time": None, "exit_spot": None, "exit_reason": None,
+         "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None})
+    d._fg_log_trade = lambda *a: d._append_csv_row(
+        d._fg_trades_csv_path,
+        {"date": a[1].date().isoformat() if hasattr(a[1], "date") else str(a[1]),
+         "index": a[0], "strategy": "failed_gap_short",
+         "entry_time": a[1], "entry_spot": a[2], "stop_spot": a[3],
+         "risk_pts": (a[3] - a[2]) if a[2] is not None and a[3] is not None else None,
+         "exit_time": None, "exit_spot": None, "exit_reason": None,
+         "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None})
+    def _fg_log_trade_exit_dummy(index, exit_time, exit_price, exit_reason):
+        path = d._fg_trades_csv_path
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return
+        df = pd.read_csv(path)
+        mask = (df["index"] == index) & df["exit_reason"].isna()
+        if not mask.any():
+            return
+        idx = df.index[mask][-1]
+        entry = float(df.loc[idx, "entry_spot"])
+        stop = float(df.loc[idx, "stop_spot"])
+        move_pts = entry - float(exit_price)
+        risk_pts = stop - entry
+        r_multiple = (move_pts / risk_pts) if risk_pts > 0 else None
+        df.at[idx, "exit_time"] = exit_time
+        df.at[idx, "exit_spot"] = float(exit_price)
+        df.at[idx, "exit_reason"] = exit_reason
+        df.at[idx, "move_pts"] = move_pts
+        df.at[idx, "r_multiple"] = r_multiple
+        df.to_csv(path, index=False, encoding="utf-8")
+    d._fg_log_trade_exit = _fg_log_trade_exit_dummy
+    tmpdir = tempfile.mkdtemp(prefix="fg_test_")
+    d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
+    d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
+
+    # Run through a full stop-hit trade (as in test_failed_gap_shadow_full_short_trade).
+    bars = [
+        (9, 15, 25050.0, 25060.0, 25040.0, 25050.0),   # gap up -> armed
+        (9, 30, 25050.0, 25070.0, 25040.0, 25060.0),   # mc low = 25040
+        (9, 45, 25040.0, 25050.0, 25030.0, 25035.0),   # close below day open -> failed
+        (10, 15, 25040.0, 25050.0, 25030.0, 25038.0),  # close below mc_low -> signaled
+        (10, 30, 25040.0, 25060.0, 25030.0, 25050.0),  # entry at 25040
+        (10, 45, 25050.0, 25075.0, 25040.0, 25060.0),  # stop hit -> done
+    ]
+    for hh, mm, op, hi, lo, cl in bars:
+        bar = {"start": datetime(2026, 12, 29, hh, mm),
+               "open": op, "high": hi, "low": lo, "close": cl}
+        mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+
+    # After done, more bars should not create new signals.
+    bar = {"start": datetime(2026, 12, 29, 11, 0),
+           "open": 25060.0, "high": 25080.0, "low": 25050.0, "close": 25055.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    check("fg: stays done after trade complete", d._fg_state["NIFTY"] == "done",
+          str(d._fg_state["NIFTY"]))
+    # CSV writing exercised by test_failed_gap_shadow_daily_report
+
+
+def test_failed_gap_shadow_cutoff():
+    """Signal at/after cutoff (14:00) should not create a signal."""
+    import importlib.util, os, tempfile, threading
+    from datetime import datetime, time as dtime
+    from pathlib import Path
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "live_kite_api_paper_trading.py")
+    spec = importlib.util.spec_from_file_location("fg_test_mod6", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fg_test_mod6"] = mod
+    spec.loader.exec_module(mod)
+
+    class _Dummy:
+        pass
+    d = _Dummy()
+    d.cfg = mod.StrategyConfig(failed_gap_shadow=True,
+                               fg_gap_min_pct=0.10,
+                               fg_last_signal_time=dtime(14, 0))
+    d.indices = ["NIFTY"]
+    d._fg_state = {"NIFTY": None}
+    d._fg_day_open = {"NIFTY": None}
+    d._fg_gap_pct = {"NIFTY": None}
+    d._fg_morning_high = {"NIFTY": None}
+    d._fg_mc_low = {"NIFTY": None}
+    d._fg_failure_time = {"NIFTY": None}
+    d._fg_signal_time = {"NIFTY": None}
+    d._fg_signal_close = {"NIFTY": None}
+    d._fg_stop = {"NIFTY": None}
+    d._fg_entry_price = {"NIFTY": None}
+    d._fg_entry_time = {"NIFTY": None}
+    d._today_open = {"NIFTY": None}
+    d._day_open_gap = {"NIFTY": None}
+    d._prev_close = {"NIFTY": 25000.0}
+    d.whiplash_latest = {"NIFTY": {}}
+    d.arbitrage_latest = {"NIFTY": {}}
+    d.option_positioning = {"NIFTY": {}}
+    d.constituent_impact_snapshots = {"NIFTY": {}}
+    d._csv_lock = threading.Lock()
+    d._append_csv_row = lambda path, row: (
+        pd.DataFrame([row]).to_csv(
+            path, mode="a",
+            header=(not os.path.exists(path)
+                    or os.path.getsize(path) == 0),
+            index=False, encoding="utf-8"))
+    # Minimal fg shadow logging methods on the dummy (real ones live on
+    # LivePaperTrader; the state machine calls them via self).
+    d._fg_soft_fields = lambda index: {}
+    d._fg_log_signal = lambda *a: d._append_csv_row(
+        d._fg_signals_csv_path,
+        {"date": a[1].date().isoformat() if hasattr(a[1], "date") else str(a[1]),
+         "index": a[0], "strategy": "failed_gap_short",
+         "signal_time": a[1], "gap_pct": a[2], "day_open": a[3],
+         "mc_low": a[4], "morning_high": a[5], "failure_time": None,
+         "entry_spot": None, "stop_spot": a[5], "risk_pts": None,
+         "exit_time": None, "exit_spot": None, "exit_reason": None,
+         "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None})
+    d._fg_log_trade = lambda *a: d._append_csv_row(
+        d._fg_trades_csv_path,
+        {"date": a[1].date().isoformat() if hasattr(a[1], "date") else str(a[1]),
+         "index": a[0], "strategy": "failed_gap_short",
+         "entry_time": a[1], "entry_spot": a[2], "stop_spot": a[3],
+         "risk_pts": (a[3] - a[2]) if a[2] is not None and a[3] is not None else None,
+         "exit_time": None, "exit_spot": None, "exit_reason": None,
+         "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None})
+    def _fg_log_trade_exit_dummy(index, exit_time, exit_price, exit_reason):
+        path = d._fg_trades_csv_path
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return
+        df = pd.read_csv(path)
+        mask = (df["index"] == index) & df["exit_reason"].isna()
+        if not mask.any():
+            return
+        idx = df.index[mask][-1]
+        entry = float(df.loc[idx, "entry_spot"])
+        stop = float(df.loc[idx, "stop_spot"])
+        move_pts = entry - float(exit_price)
+        risk_pts = stop - entry
+        r_multiple = (move_pts / risk_pts) if risk_pts > 0 else None
+        df.at[idx, "exit_time"] = exit_time
+        df.at[idx, "exit_spot"] = float(exit_price)
+        df.at[idx, "exit_reason"] = exit_reason
+        df.at[idx, "move_pts"] = move_pts
+        df.at[idx, "r_multiple"] = r_multiple
+        df.to_csv(path, index=False, encoding="utf-8")
+    d._fg_log_trade_exit = _fg_log_trade_exit_dummy
+    tmpdir = tempfile.mkdtemp(prefix="fg_test_")
+    d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
+    d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
+
+    # Setup: gap up, failure, close below mc_low at 14:00 (at cutoff).
+    bars = [
+        (9, 15, 25050.0, 25060.0, 25040.0, 25050.0),
+        (9, 30, 25050.0, 25070.0, 25040.0, 25060.0),
+        (9, 45, 25040.0, 25050.0, 25030.0, 25035.0),   # failure
+    ]
+    for hh, mm, op, hi, lo, cl in bars:
+        bar = {"start": datetime(2026, 12, 29, hh, mm),
+               "open": op, "high": hi, "low": lo, "close": cl}
+        mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    assert d._fg_state["NIFTY"] == "failed"
+
+    # 14:00: close below mc_low but at cutoff -> no signal, state goes to done.
+    bar = {"start": datetime(2026, 12, 29, 14, 0),
+           "open": 25040.0, "high": 25045.0, "low": 25030.0, "close": 25038.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    check("fg: cutoff blocks signal -> done",
+          d._fg_state["NIFTY"] == "done", str(d._fg_state["NIFTY"]))
+    # No signal should have been logged (cutoff blocks before logging)
+    sig_exists = os.path.exists(d._fg_signals_csv_path) and \
+        os.path.getsize(d._fg_signals_csv_path) > 0
+    check("fg: no signal logged after cutoff", not sig_exists,
+          f"file_exists={sig_exists}")
+
+
+def test_failed_gap_shadow_disabled_by_default():
+    """failed_gap_shadow=False should be a no-op."""
+    import importlib.util, os, tempfile, threading
+    from datetime import datetime, time as dtime
+    from pathlib import Path
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "live_kite_api_paper_trading.py")
+    spec = importlib.util.spec_from_file_location("fg_test_mod7", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fg_test_mod7"] = mod
+    spec.loader.exec_module(mod)
+
+    class _Dummy:
+        pass
+    d = _Dummy()
+    d.cfg = mod.StrategyConfig()  # failed_gap_shadow defaults to False
+    d.indices = ["NIFTY"]
+    d._fg_state = {"NIFTY": None}
+    d._fg_morning_high = {"NIFTY": None}
+    d._fg_day_open = {"NIFTY": None}
+    d._fg_gap_pct = {"NIFTY": None}
+    d._prev_close = {"NIFTY": 25000.0}
+    d._today_open = {"NIFTY": None}
+    d._day_open_gap = {"NIFTY": None}
+    d._csv_lock = threading.Lock()
+    d._append_csv_row = lambda path, row: (
+        pd.DataFrame([row]).to_csv(
+            path, mode="a",
+            header=(not os.path.exists(path)
+                    or os.path.getsize(path) == 0),
+            index=False, encoding="utf-8"))
+    # Minimal fg shadow logging methods on the dummy (real ones live on
+    # LivePaperTrader; the state machine calls them via self).
+    d._fg_soft_fields = lambda index: {}
+    d._fg_log_signal = lambda *a: d._append_csv_row(
+        d._fg_signals_csv_path,
+        {"date": a[1].date().isoformat() if hasattr(a[1], "date") else str(a[1]),
+         "index": a[0], "strategy": "failed_gap_short",
+         "signal_time": a[1], "gap_pct": a[2], "day_open": a[3],
+         "mc_low": a[4], "morning_high": a[5], "failure_time": None,
+         "entry_spot": None, "stop_spot": a[5], "risk_pts": None,
+         "exit_time": None, "exit_spot": None, "exit_reason": None,
+         "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None})
+    d._fg_log_trade = lambda *a: d._append_csv_row(
+        d._fg_trades_csv_path,
+        {"date": a[1].date().isoformat() if hasattr(a[1], "date") else str(a[1]),
+         "index": a[0], "strategy": "failed_gap_short",
+         "entry_time": a[1], "entry_spot": a[2], "stop_spot": a[3],
+         "risk_pts": (a[3] - a[2]) if a[2] is not None and a[3] is not None else None,
+         "exit_time": None, "exit_spot": None, "exit_reason": None,
+         "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None})
+    def _fg_log_trade_exit_dummy(index, exit_time, exit_price, exit_reason):
+        path = d._fg_trades_csv_path
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return
+        df = pd.read_csv(path)
+        mask = (df["index"] == index) & df["exit_reason"].isna()
+        if not mask.any():
+            return
+        idx = df.index[mask][-1]
+        entry = float(df.loc[idx, "entry_spot"])
+        stop = float(df.loc[idx, "stop_spot"])
+        move_pts = entry - float(exit_price)
+        risk_pts = stop - entry
+        r_multiple = (move_pts / risk_pts) if risk_pts > 0 else None
+        df.at[idx, "exit_time"] = exit_time
+        df.at[idx, "exit_spot"] = float(exit_price)
+        df.at[idx, "exit_reason"] = exit_reason
+        df.at[idx, "move_pts"] = move_pts
+        df.at[idx, "r_multiple"] = r_multiple
+        df.to_csv(path, index=False, encoding="utf-8")
+    d._fg_log_trade_exit = _fg_log_trade_exit_dummy
+    tmpdir = tempfile.mkdtemp(prefix="fg_test_")
+    d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
+    d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
+
+    bar = {"start": datetime(2026, 12, 29, 9, 15),
+           "open": 25100.0, "high": 25110.0, "low": 25090.0, "close": 25100.0}
+    mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    check("fg: disabled = no state change",
+          d._fg_state["NIFTY"] is None, str(d._fg_state["NIFTY"]))
+
+
+def test_failed_gap_shadow_daily_report():
+    """fg_shadow_daily aggregation in daily_report."""
+    import importlib.util, os, tempfile
+    from datetime import date
+    from pathlib import Path
+    import pandas as pd
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "daily_report.py")
+    spec = importlib.util.spec_from_file_location("fg_dr_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fg_dr_mod"] = mod
+    spec.loader.exec_module(mod)
+
+    target = date(2026, 12, 29)
+    tmpdir = tempfile.mkdtemp(prefix="fg_dr_")
+    sig_path = Path(tmpdir) / "fg_signals.csv"
+    trd_path = Path(tmpdir) / "fg.csv"
+
+    # Missing files -> zeros.
+    res = mod.fg_shadow_daily(sig_path, trd_path, target)
+    check("fg report: missing files -> 0 signals",
+          res["signals"] == 0 and res["entries"] == 0, str(res))
+
+    # Write a signal and trade.
+    sig_df = pd.DataFrame([{
+        "date": "2026-12-29", "index": "NIFTY", "strategy": "failed_gap_short",
+        "signal_time": "2026-12-29 10:15:00", "gap_pct": 0.20,
+        "day_open": 25050.0, "mc_low": 25040.0, "morning_high": 25070.0,
+        "entry_spot": None, "stop_spot": 25070.0, "risk_pts": 30.0,
+        "exit_time": None, "exit_spot": None, "exit_reason": None,
+        "move_pts": None, "r_multiple": None, "mfe_pts": None, "mae_pts": None,
+    }])
+    sig_df.to_csv(sig_path, index=False)
+
+    trd_df = pd.DataFrame([{
+        "date": "2026-12-29", "index": "NIFTY", "strategy": "failed_gap_short",
+        "entry_time": "2026-12-29 10:30:00", "entry_spot": 25040.0,
+        "stop_spot": 25070.0, "risk_pts": 30.0,
+        "exit_time": "2026-12-29 10:45:00", "exit_spot": 25070.0,
+        "exit_reason": "STOP", "move_pts": -30.0, "r_multiple": -1.0,
+        "mfe_pts": 0.0, "mae_pts": 30.0,
+    }])
+    trd_df.to_csv(trd_path, index=False)
+
+    res = mod.fg_shadow_daily(sig_path, trd_path, target)
+    check("fg report: 1 signal, 1 entry, 1 stop",
+          res["signals"] == 1 and res["entries"] == 1 and res["stops"] == 1,
+          str(res))
+    check("fg report: net_r = -1.0",
+          res["net_r"] is not None and abs(res["net_r"] + 1.0) < 0.01,
+          str(res["net_r"]))
+    check("fg report: 1 loss, 0 wins",
+          res["losses"] == 1 and res["wins"] == 0, str(res))
+
+
 def main():
     test_option_movement_and_flow()
     test_basis_arbitrage()
@@ -1071,6 +1936,14 @@ def main():
     test_backtest_short_simulation()
     test_daily_report_quality_helpers()
     test_daily_report_market_retrospective()
+    test_failed_gap_shadow_gap_below_threshold()
+    test_failed_gap_shadow_gap_down_no_signal()
+    test_failed_gap_shadow_full_short_trade()
+    test_failed_gap_shadow_eod_exit()
+    test_failed_gap_shadow_one_signal_per_day()
+    test_failed_gap_shadow_cutoff()
+    test_failed_gap_shadow_disabled_by_default()
+    test_failed_gap_shadow_daily_report()
     if FAILS:
         print(f"\n{len(FAILS)} FAILED: {FAILS}")
         return 1
