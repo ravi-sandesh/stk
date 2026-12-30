@@ -1073,7 +1073,7 @@ def test_failed_gap_shadow_gap_below_threshold():
     d = _Dummy()
     d.cfg = mod.StrategyConfig(failed_gap_shadow=True,
                                fg_gap_min_pct=0.10,
-                               fg_last_signal_time=dtime(14, 0))
+                               fg_last_signal_time=dtime(13, 0))
     d.indices = ["NIFTY"]
     d._fg_state = {"NIFTY": None}
     d._fg_day_open = {"NIFTY": None}
@@ -1172,7 +1172,7 @@ def test_failed_gap_shadow_gap_down_no_signal():
     d = _Dummy()
     d.cfg = mod.StrategyConfig(failed_gap_shadow=True,
                                fg_gap_min_pct=0.10,
-                               fg_last_signal_time=dtime(14, 0))
+                               fg_last_signal_time=dtime(13, 0))
     d.indices = ["NIFTY"]
     d._fg_state = {"NIFTY": None}
     d._fg_day_open = {"NIFTY": None}
@@ -1271,7 +1271,7 @@ def test_failed_gap_shadow_full_short_trade():
     d = _Dummy()
     d.cfg = mod.StrategyConfig(failed_gap_shadow=True,
                                fg_gap_min_pct=0.10,
-                               fg_last_signal_time=dtime(14, 0))
+                               fg_last_signal_time=dtime(13, 0))
     d.indices = ["NIFTY"]
     d._fg_state = {"NIFTY": None}
     d._fg_day_open = {"NIFTY": None}
@@ -1425,7 +1425,7 @@ def test_failed_gap_shadow_eod_exit():
     d = _Dummy()
     d.cfg = mod.StrategyConfig(failed_gap_shadow=True,
                                fg_gap_min_pct=0.10,
-                               fg_last_signal_time=dtime(14, 0))
+                               fg_last_signal_time=dtime(13, 0))
     d.indices = ["NIFTY"]
     d._fg_state = {"NIFTY": None}
     d._fg_day_open = {"NIFTY": None}
@@ -1569,7 +1569,7 @@ def test_failed_gap_shadow_one_signal_per_day():
     d = _Dummy()
     d.cfg = mod.StrategyConfig(failed_gap_shadow=True,
                                fg_gap_min_pct=0.10,
-                               fg_last_signal_time=dtime(14, 0))
+                               fg_last_signal_time=dtime(13, 0))
     d.indices = ["NIFTY"]
     d._fg_state = {"NIFTY": None}
     d._fg_day_open = {"NIFTY": None}
@@ -1682,7 +1682,7 @@ def test_failed_gap_shadow_cutoff():
     d = _Dummy()
     d.cfg = mod.StrategyConfig(failed_gap_shadow=True,
                                fg_gap_min_pct=0.10,
-                               fg_last_signal_time=dtime(14, 0))
+                               fg_last_signal_time=dtime(13, 0))
     d.indices = ["NIFTY"]
     d._fg_state = {"NIFTY": None}
     d._fg_day_open = {"NIFTY": None}

@@ -590,7 +590,7 @@ class StrategyConfig:
     # soft-signal gate, no expiry-day block. Soft signals are logged only.
     failed_gap_shadow: bool = False
     fg_gap_min_pct: float = 0.10          # minimum gap-up percent
-    fg_last_signal_time: dtime = dtime(14, 0)  # no new signals at/after
+    fg_last_signal_time: dtime = dtime(13, 0)  # no new signals at/after (13:00 beats 14:00 in backtest: +5.15R vs +3.67R, 2024)
 
     # Handbook rule 9: stay out when India VIX is extremely low.
     # VIX < 10 occurred on 3.6% of sessions in Sep-2024..Mar-2026 and the filter
@@ -7470,7 +7470,7 @@ def main() -> int:
                         "(default: KITE_FG_GAP_MIN_PCT or 0.10)")
     parser.add_argument("--fg-last-signal", type=str, default=None,
                         help="failed-gap shadow: no new signals at/after this "
-                        "HH:MM IST (default: KITE_FG_LAST_SIGNAL or 14:00)")
+                        "HH:MM IST (default: KITE_FG_LAST_SIGNAL or 13:00)")
     parser.add_argument("--max-daily-loss-pct", type=float, default=None,
                         help="rule 1: stop new entries after this %% of day-start capital "
                              "is lost (default: KITE_DAILY_LOSS_PCT or 3.5)")
@@ -7657,7 +7657,7 @@ def main() -> int:
         _fh, _fm = args.fg_last_signal.split(":")
         fg_last_signal_time = dtime(int(_fh), int(_fm))
     else:
-        _fgs = os.environ.get("KITE_FG_LAST_SIGNAL", "14:00")
+        _fgs = os.environ.get("KITE_FG_LAST_SIGNAL", "13:00")
         _fh, _fm = _fgs.split(":")
         fg_last_signal_time = dtime(int(_fh), int(_fm))
     daily_pct = (args.max_daily_loss_pct if args.max_daily_loss_pct is not None
