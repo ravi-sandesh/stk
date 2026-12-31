@@ -2003,6 +2003,189 @@ def test_failed_gap_shadow_daily_report():
           res["losses"] == 1 and res["wins"] == 0, str(res))
 
 
+def test_signal_quality_uses_gex_proxy():
+    """Both live bots must derive gex_regime from option_positioning.gex_proxy_cr."""
+    import importlib.util, sys
+
+    class _Dummy:
+        whiplash_latest = {}
+        arbitrage_latest = {}
+        constituent_impact_snapshots = {}
+        soft_latest = {}
+        option_positioning = {"NIFTY": {"pcr_oi": 1.0, "gex_proxy_cr": -500.0}}
+
+    for name, rel in (
+        ("gex_quality_base", "live_kite_api_paper_trading.py"),
+        ("gex_quality_expE", "live_kite_api_paper_trading_expE.py"),
+    ):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), rel)
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        label, score, reasons = mod.LivePaperTrader._signal_quality(
+            _Dummy(), "NIFTY", "LONG", {"adx": 22.0})
+        check(f"signal quality uses gex proxy ({rel})",
+              label == "NEGATIVE" and score == -1.0
+              and any("gex_negative" in r for r in reasons),
+              f"label={label} score={score} reasons={reasons}")
+
+
+def test_daily_report_soft_short_inversion_and_signed_impact():
+    """SHORT reads invert and impact uses signed P&L, not outcome labels."""
+    import daily_report as dr
+    import shutil
+    from datetime import date
+
+    old_base = dr.BASE
+    tmpdir = Path(tempfile.mkdtemp(prefix="dr_soft_"))
+    try:
+        dr.BASE = tmpdir
+        sig = pd.DataFrame([
+            {"signal_id": "s_short_loss", "signal_time": "2026-12-29 10:00:00",
+             "side": "SHORT", "gex_regime": "positive", "pcr_oi": 0.6},
+            {"signal_id": "s_short_win", "signal_time": "2026-12-29 11:00:00",
+             "side": "SHORT", "gex_regime": "negative", "pcr_oi": 1.2},
+            {"signal_id": "s_long_trail_win", "signal_time": "2026-12-29 12:00:00",
+             "side": "LONG", "gex_regime": "negative", "pcr_oi": 1.2},
+            {"signal_id": "s_unknown", "signal_time": "2026-12-29 13:00:00",
+             "side": "LONG", "gex_regime": "negative", "pcr_oi": 1.2},
+        ])
+        trd = pd.DataFrame([
+            {"signal_id": "s_short_loss", "entry_time": "2026-12-29 10:00:00",
+             "outcome": "LOSS", "net_r": -1.0, "net_pnl": -1000.0},
+            {"signal_id": "s_short_win", "entry_time": "2026-12-29 11:00:00",
+             "outcome": "TRAIL", "net_r": 1.5, "net_pnl": 1500.0},
+            {"signal_id": "s_long_trail_win", "entry_time": "2026-12-29 12:00:00",
+             "outcome": "TRAIL", "net_r": 1.5, "net_pnl": 1500.0},
+            {"signal_id": "s_unknown", "entry_time": "2026-12-29 13:00:00",
+             "outcome": "MYSTERY", "net_r": None, "net_pnl": None},
+        ])
+        sig.to_csv(tmpdir / "live_paper_trade_log_expC_signals.csv", index=False)
+        trd.to_csv(tmpdir / "live_paper_trade_log_expC.csv", index=False)
+
+        scoring = dr.score_soft_signals_daily(date(2026, 12, 29))
+        gex = scoring["soft:gex_regime"]
+        check("soft scoring: SHORT loss + inverted read = correct",
+              gex["calls"] == 3 and gex["correct"] == 2
+              and gex["incorrect"] == 1,
+              str(gex))
+        check("soft scoring: TRAIL winner is UP, not saved loser",
+              gex["impact_value"] == -500.0
+              and "saved Rs.1,000 on 1 loser" in gex["impact"]
+              and "missed Rs.1,500 on 1 winner" in gex["impact"],
+              gex.get("impact"))
+        check("soft scoring: calls equal classified reads",
+              gex["calls"] == gex["correct"] + gex["incorrect"],
+              str(gex))
+        check("direction helper: numeric P&L overrides outcome label",
+              dr._classify_trade_direction("TRAIL", net_r=1.5) == "UP"
+              and dr._classify_trade_direction("SCALED_SL", net_r=0.4) == "UP"
+              and dr._classify_trade_direction("HALT_EXIT", net_r=-0.2) == "DOWN"
+              and dr._classify_trade_direction("HALT_EXIT") is None,
+              "direction mapping mismatch")
+    finally:
+        dr.BASE = old_base
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_daily_report_hard_scoring_includes_aborted():
+    """ABORTED premium_atr rows count as hard-filter blocks with real impact."""
+    import daily_report as dr
+    import shutil
+    from datetime import date
+
+    old_base = dr.BASE
+    tmpdir = Path(tempfile.mkdtemp(prefix="dr_hard_"))
+    try:
+        dr.BASE = tmpdir
+        sig = pd.DataFrame([{
+            "signal_id": "NIFTY:20261218:1215",
+            "signal_time": "2026-12-18 12:00:00",
+            "index": "NIFTY", "side": "LONG",
+            "decision": "ABORTED", "skip_reason": "premium_atr",
+        }])
+        other_sig = pd.DataFrame([{
+            "signal_id": "NIFTY:20261218:1215",
+            "signal_time": "2026-12-18 12:00:00",
+            "index": "NIFTY", "side": "LONG",
+            "decision": "TRADED", "skip_reason": "",
+        }])
+        trd = pd.DataFrame([{
+            "signal_id": "NIFTY:20261218:1215",
+            "entry_time": "2026-12-18 12:00:00",
+            "net_pnl": -1000.0,
+        }])
+        sig.to_csv(tmpdir / "live_paper_trade_log_expC_signals.csv", index=False)
+        other_sig.to_csv(tmpdir / "live_paper_trade_log_expD_signals.csv", index=False)
+        trd.to_csv(tmpdir / "live_paper_trade_log_expD.csv", index=False)
+
+        scoring = dr.score_hard_signals_daily(date(2026, 12, 18))
+        premium = scoring.get("hard:premium_atr")
+        check("hard scoring: ABORTED premium_atr counted",
+              premium is not None and premium["blocked"] == 1,
+              str(premium))
+        check("hard scoring: ABORTED cross-experiment loss saved",
+              premium is not None and premium["real_saved"] == 1000.0
+              and premium["n_real_losers"] == 1,
+              str(premium))
+    finally:
+        dr.BASE = old_base
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_failed_gap_backtest_default_cutoff_and_eod():
+    """Backtest default cutoff must be 13:00 and EOD exit at the 15:15 close."""
+    import inspect
+    from datetime import time as dtime
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "backtest_failed_gap.py")
+    spec = importlib.util.spec_from_file_location("fg_bt_fix_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fg_bt_fix_mod"] = mod
+    spec.loader.exec_module(mod)
+
+    check("fg backtest default cutoff matches live 13:00",
+          inspect.signature(mod.backtest_failed_gap)
+          .parameters["last_signal_time"].default == dtime(13, 0),
+          str(inspect.signature(mod.backtest_failed_gap)))
+
+    bars = [
+        (datetime(2026, 12, 28, 15, 15), 100.0, 101.0, 99.5, 100.0),
+        (datetime(2026, 12, 29, 9, 15), 101.0, 102.0, 100.5, 100.8),
+        (datetime(2026, 12, 29, 9, 30), 100.8, 103.0, 100.2, 101.5),
+        (datetime(2026, 12, 29, 9, 45), 101.0, 101.5, 99.5, 100.0),
+        (datetime(2026, 12, 29, 10, 0), 100.0, 100.5, 98.0, 98.5),
+        (datetime(2026, 12, 29, 15, 15), 98.5, 99.0, 98.0, 98.5),
+        # Would hit the 103 stop if the backtest wrongly included the 15:30 bar.
+        (datetime(2026, 12, 29, 15, 30), 98.5, 105.0, 98.0, 105.0),
+    ]
+    df = pd.DataFrame(bars, columns=["bar_start", "open", "high", "low", "close"])
+    res = mod.backtest_failed_gap(df, "NIFTY", gap_min_pct=0.10)
+    check("fg backtest exits EOD at 15:15, not 15:30",
+          len(res) == 1 and res[0]["exit_reason"] == "EOD"
+          and res[0]["exit_time"] == "15:15"
+          and res[0]["exit_spot"] == 98.5,
+          str(res))
+
+    # A first breakdown at 13:30 is inside the old 14:00 default but outside
+    # the live 13:00 cutoff; the default must reject it.
+    late_bars = [
+        (datetime(2026, 12, 28, 15, 15), 100.0, 101.0, 99.5, 100.0),
+        (datetime(2026, 12, 29, 9, 15), 101.0, 102.0, 100.5, 100.8),
+        (datetime(2026, 12, 29, 9, 30), 100.8, 103.0, 100.2, 101.5),
+        (datetime(2026, 12, 29, 13, 30), 101.0, 101.5, 99.5, 100.0),
+        (datetime(2026, 12, 29, 13, 45), 100.0, 100.5, 98.0, 98.5),
+        (datetime(2026, 12, 29, 15, 15), 98.5, 99.0, 98.0, 98.5),
+    ]
+    late_df = pd.DataFrame(late_bars,
+                           columns=["bar_start", "open", "high", "low", "close"])
+    check("fg backtest default rejects 13:30 signal",
+          mod.backtest_failed_gap(late_df, "NIFTY", gap_min_pct=0.10) == [],
+          str(mod.backtest_failed_gap(late_df, "NIFTY", gap_min_pct=0.10)))
+
+
 def main():
     test_option_movement_and_flow()
     test_basis_arbitrage()
@@ -2031,6 +2214,10 @@ def main():
     test_failed_gap_backtest_morning_high_export()
     test_failed_gap_shadow_disabled_by_default()
     test_failed_gap_shadow_daily_report()
+    test_signal_quality_uses_gex_proxy()
+    test_daily_report_soft_short_inversion_and_signed_impact()
+    test_daily_report_hard_scoring_includes_aborted()
+    test_failed_gap_backtest_default_cutoff_and_eod()
     if FAILS:
         print(f"\n{len(FAILS)} FAILED: {FAILS}")
         return 1

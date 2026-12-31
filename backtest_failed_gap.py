@@ -68,7 +68,7 @@ def load_15m(index: str, start: date | None, end: date | None) -> pd.DataFrame:
     df = df.sort_values("bar_start").reset_index(drop=True)
 
     df = df[(df["bar_start"].dt.time >= dtime(9, 15)) &
-            (df["bar_start"].dt.time <= dtime(15, 30))].copy()
+            (df["bar_start"].dt.time <= dtime(15, 15))].copy()
 
     if start is not None:
         df = df[df["bar_start"].dt.date >= start]
@@ -82,7 +82,7 @@ def backtest_failed_gap(
     df: pd.DataFrame,
     index: str,
     gap_min_pct: float = 0.10,
-    last_signal_time: dtime = dtime(14, 0),
+    last_signal_time: dtime = dtime(13, 0),
     stop_buffer_pct: float = 0.0,
 ) -> list[dict]:
     """
@@ -175,7 +175,7 @@ def backtest_failed_gap(
                 exit_reason = "STOP"
                 exit_pos = pos
                 break
-            if times.iloc[pos] >= dtime(15, 30):
+            if times.iloc[pos] >= dtime(15, 15):
                 exit_price = closes[pos]
                 exit_time = day_df["bar_start"].iloc[pos]
                 exit_reason = "EOD"
@@ -286,7 +286,7 @@ def main() -> int:
         df = load_15m(args.index, start, end)
         print(f"\n{'='*70}")
         print(f"FAILED-GAP SHORT BACKTEST: {args.index}")
-        lt = dtime(14, 0)
+        lt = dtime(13, 0)
         if args.cutoff:
             hh, mm = args.cutoff.split(":")
             lt = dtime(int(hh), int(mm))
@@ -313,15 +313,15 @@ def main() -> int:
               f"({df['bar_start'].dt.date.nunique()} trading days)")
         print(f"{'='*70}")
 
-        print("\n--- BASELINE (gap>=0.10%, cutoff 14:00) ---")
+        print("\n--- BASELINE (gap>=0.10%, cutoff 13:00) ---")
         res = backtest_failed_gap(df, args.index,
-                                  gap_min_pct=0.10, last_signal_time=dtime(14, 0))
+                                  gap_min_pct=0.10, last_signal_time=dtime(13, 0))
         summarize(res, "baseline")
 
         print("\n--- GAP THRESHOLD SWEEP ---")
         for g in [0.05, 0.10, 0.15, 0.20]:
             res = backtest_failed_gap(df, args.index,
-                                      gap_min_pct=g, last_signal_time=dtime(14, 0))
+                                      gap_min_pct=g, last_signal_time=dtime(13, 0))
             summarize(res, f">= {g:.2f}%")
 
         print("\n--- ENTRY CUTOFF SWEEP ---")
@@ -334,7 +334,7 @@ def main() -> int:
         for buf in [0.0, 0.1, 0.2]:
             res = backtest_failed_gap(df, args.index,
                                       gap_min_pct=0.10,
-                                      last_signal_time=dtime(14, 0),
+                                      last_signal_time=dtime(13, 0),
                                       stop_buffer_pct=buf)
             summarize(res, f"buffer {buf}%")
 

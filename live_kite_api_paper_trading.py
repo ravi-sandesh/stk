@@ -2522,14 +2522,15 @@ class LivePaperTrader:
         arb = self.arbitrage_latest.get(index) or {}
         snap = self.constituent_impact_snapshots.get(index) or {}
         latest = self.soft_latest.get(index, {})
+        pos = self.option_positioning.get(index) or {}
         return signal_quality_class(
             side,
             whiplash_level=whip.get("whiplash_level"),
             realized_vs_implied=arb.get("realized_vs_implied_ratio"),
             breadth_divergence=latest.get("breadth_divergence"),
             breadth_gap_pct=snap.get("breadth_gap_pct"),
-            pcr_oi=(self.option_positioning.get(index) or {}).get("pcr_oi"),
-            gex_regime=(self.option_positioning.get(index) or {}).get("gex_regime"),
+            pcr_oi=pos.get("pcr_oi"),
+            gex_regime=classify_gex_regime(pos.get("gex_proxy_cr")),
             option_straddle_pct=arb.get("option_straddle_pct"),
             arb_basis_direction=arb.get("basis_direction"),
             option_flow_bias=arb.get("option_flow_bias"),

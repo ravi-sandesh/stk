@@ -523,8 +523,31 @@ def expE_shadow_hedge_summary(target_date: date) -> dict:
     }
 
 
-def _classify_trade_direction(outcome: Optional[str]) -> Optional[str]:
-    """Classify trade outcome direction for signal scoring."""
+def _classify_trade_direction(outcome: Optional[str] = None,
+                              net_r=None, net_pnl=None) -> Optional[str]:
+    """Classify trade result direction for signal scoring.
+
+    Prefer the sign of the realized R/P&L because outcome labels such as
+    TRAIL, SCALED_SL, HALT_EXIT and EOD_EXIT can be either profitable or
+    unprofitable. Fall back to the outcome label only when no numeric result
+    is available.
+    """
+    for val in (net_r, net_pnl):
+        if val is None:
+            continue
+        try:
+            if pd.isna(val):
+                continue
+            f = float(val)
+        except (TypeError, ValueError):
+            continue
+        if f != f:  # NaN
+            continue
+        if f > 0:
+            return "UP"
+        if f < 0:
+            return "DOWN"
+        return "FLAT"
     if outcome is None:
         return None
     o = str(outcome).strip().upper()
@@ -532,7 +555,7 @@ def _classify_trade_direction(outcome: Optional[str]) -> Optional[str]:
         return None
     if any(k in o for k in ("WIN", "TARGET", "SCALED_WIN")):
         return "UP"
-    if any(k in o for k in ("LOSS", "STOP")):
+    if any(k in o for k in ("LOSS", "STOP", "SCALED_SL")):
         return "DOWN"
     if any(k in o for k in ("STAGNATION", "EOD", "SQUARE-OFF", "TRAIL")):
         return "FLAT"
@@ -646,15 +669,17 @@ def _signal_is_bearish(row: pd.Series, signal_name: str) -> Optional[bool]:
 
 
 def score_soft_signals_daily(target_date: date) -> dict:
-    """Score each soft signal's directional call vs trade outcome for all experiments.
+    """Score each soft signal's directional call vs trade result for all experiments.
 
-    A bearish soft signal on a LONG trade that ends DOWN or FLAT = correct.
-    A bullish soft signal on a LONG trade that ends UP = correct.
-    Neutral reads are not counted. Score = correct - incorrect.
+    Reads are expressed for a LONG trade and inverted for SHORT trades:
+    a bearish-for-trade read on a DOWN/FLAT result = correct; a bullish-for-trade
+    read on an UP result = correct. Neutral reads are not counted.
+    Score = correct - incorrect.
 
     Virtual impact: if the soft signal had been a hard filter blocking all trades
-    where the signal is bearish, what P&L would have been saved (losers avoided)
-    vs missed (winners skipped)? Reported as rupee impact per signal.
+    where the signal was bearish-for-trade, what P&L would have been saved
+    (losers avoided) vs missed (winners skipped)? Reported as rupee impact per
+    signal. Direction and impact use signed realized results, not outcome labels.
     """
     scoring = {}
     signal_cols = [
@@ -690,7 +715,12 @@ def score_soft_signals_daily(target_date: date) -> dict:
         if merged.empty:
             continue
 
-        merged["_direction"] = merged["outcome"].apply(_classify_trade_direction)
+        merged["_direction"] = merged.apply(
+            lambda r: _classify_trade_direction(
+                r.get("outcome"), net_r=r.get("net_r"),
+                net_pnl=r.get("net_pnl")),
+            axis=1,
+        )
         merged["_net_pnl"] = pd.to_numeric(merged["net_pnl"], errors="coerce")
 
         # Per-signal virtual impact accumulators
@@ -709,26 +739,31 @@ def score_soft_signals_daily(target_date: date) -> dict:
                                 "blocked": 0}
 
             for _, row in merged.iterrows():
-                bearish = _signal_is_bearish(row, col)
-                if bearish is None:
+                bearish_long = _signal_is_bearish(row, col)
+                if bearish_long is None:
                     scoring[key]["neutral"] += 1
                     continue
-                scoring[key]["calls"] += 1
                 direction = row["_direction"]
+                if direction is None or pd.isna(direction):
+                    # Unresolvable outcome: do not count a call.
+                    continue
+                side = str(row.get("side", "")).strip().upper()
+                bearish = (not bearish_long) if side == "SHORT" else bool(bearish_long)
+                scoring[key]["calls"] += 1
+                pnl = row["_net_pnl"]
+                pnl_val = float(pnl) if pd.notna(pnl) else None
                 if direction == "DOWN":
                     scoring[key]["correct" if bearish else "incorrect"] += 1
-                    if bearish:
-                        vir_saved[col] += abs(float(row["_net_pnl"]) if pd.notna(row["_net_pnl"]) else 0.0)
-                        vir_n_losers[col] += 1
                 elif direction == "FLAT":
                     scoring[key]["correct" if bearish else "incorrect"] += 1
-                    if bearish:
-                        vir_saved[col] += abs(float(row["_net_pnl"]) if pd.notna(row["_net_pnl"]) else 0.0)
-                        vir_n_losers[col] += 1
                 elif direction == "UP":
                     scoring[key]["incorrect" if bearish else "correct"] += 1
-                    if bearish:
-                        vir_missed[col] += float(row["_net_pnl"]) if pd.notna(row["_net_pnl"]) else 0.0
+                if bearish and pnl_val is not None:
+                    if pnl_val < 0:
+                        vir_saved[col] += abs(pnl_val)
+                        vir_n_losers[col] += 1
+                    elif pnl_val > 0:
+                        vir_missed[col] += pnl_val
                         vir_n_winners[col] += 1
 
         # Attach virtual impact to scoring entries
@@ -845,7 +880,7 @@ def score_hard_signals_daily(target_date: date) -> dict:
         if "decision" not in sig.columns:
             continue
 
-        skipped = sig[sig["decision"] == "SKIPPED"]
+        skipped = sig[sig["decision"].isin(["SKIPPED", "ABORTED"])]
         for _, row in skipped.iterrows():
             reason = row.get("skip_reason")
             if pd.isna(reason) or reason not in hard_filters:
@@ -932,11 +967,11 @@ def _print_signal_scoring(scoring: dict, line) -> None:
         line(f"  {v['type']:<5} {sig:<20} {v['calls']:>5}  {v['correct']:>7}  {v['incorrect']:>9}  {v['neutral']:>7}  {blocked:>7}  {acc:>8}  {v['score']:>6}  {impact}")
         line(f"          {v.get('comments', '')}")
     line("")
-    line("  Scoring rules (LONG trades only):")
-    line("  * Soft signals: bearish read on DOWN/FLAT outcome = correct; bullish read on UP = correct;")
+    line("  Scoring rules (SHORT trades invert the LONG-side soft read):")
+    line("  * Soft signals: bearish-for-trade read on DOWN/FLAT result = correct; bullish-for-trade read on UP = correct;")
     line("    neutral reads are not counted. Score = correct - incorrect.")
     line("    Virtual impact = P&L that would have been saved/missed if the signal had blocked entry.")
-    line("  * Hard filters: entry gates (AND-gated). 'Blocked' = trades skipped by this filter.")
+    line("  * Hard filters: entry gates (AND-gated). 'Blocked' = trades skipped/aborted by this filter.")
     line("    Real impact = cross-experiment P&L avoided/missed when the same signal was taken")
     line("    in another experiment (e.g. expC took a BANKNIFTY trade expD blocked on body_filter).")
     line("  Single-day sample, not statistically validated.")
