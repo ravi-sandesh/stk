@@ -152,9 +152,19 @@ def arm_daily(trade_csv: Path, signal_csv: Path, daily_csv: Path, tag: str,
             d = d[d["day"].astype(str) == target_date.isoformat()]
         if not d.empty:
             row = d.iloc[-1]
-            result["day_start_capital"] = _safe_num(row.get("balance"))
             result["day_end_capital"] = _safe_num(row.get("end_capital"))
             result["day_pnl"] = _safe_num(row.get("day_pnl"))
+            # Daily logs store end_capital/day_pnl, not a balance column. Derive
+            # starting capital from them; keep an explicit balance when present.
+            balance = row.get("balance") if "balance" in d.columns else None
+            if balance is not None and not (
+                    isinstance(balance, float) and pd.isna(balance)):
+                result["day_start_capital"] = _safe_num(balance)
+            else:
+                result["day_start_capital"] = (
+                    result["day_end_capital"] - result["day_pnl"]
+                    if result["day_end_capital"] is not None
+                    and result["day_pnl"] is not None else None)
             result["halted"] = bool(row.get("halted", False))
 
     return result
@@ -688,6 +698,12 @@ def score_soft_signals_daily(target_date: date) -> dict:
         "arb_basis_direction", "option_flow_bias",
     ]
 
+    # Pooled virtual-impact accumulators across all experiments.
+    vir_saved = {c: 0.0 for c in signal_cols}   # P&L avoided on losers/flat
+    vir_missed = {c: 0.0 for c in signal_cols}   # P&L forgone on winners
+    vir_n_losers = {c: 0 for c in signal_cols}
+    vir_n_winners = {c: 0 for c in signal_cols}
+
     for tag in EXPERIMENTS:
         sig_path = BASE / f"live_paper_trade_log_{tag}_signals.csv"
         trd_path = BASE / f"live_paper_trade_log_{tag}.csv"
@@ -722,12 +738,6 @@ def score_soft_signals_daily(target_date: date) -> dict:
             axis=1,
         )
         merged["_net_pnl"] = pd.to_numeric(merged["net_pnl"], errors="coerce")
-
-        # Per-signal virtual impact accumulators
-        vir_saved = {c: 0.0 for c in signal_cols}   # P&L avoided on losers/flat
-        vir_missed = {c: 0.0 for c in signal_cols}   # P&L forgone on winners
-        vir_n_losers = {c: 0 for c in signal_cols}
-        vir_n_winners = {c: 0 for c in signal_cols}
 
         for col in signal_cols:
             if col not in merged.columns:
@@ -766,26 +776,26 @@ def score_soft_signals_daily(target_date: date) -> dict:
                         vir_missed[col] += pnl_val
                         vir_n_winners[col] += 1
 
-        # Attach virtual impact to scoring entries
-        for col in signal_cols:
-            key = f"soft:{col}"
-            if key not in scoring:
-                continue
-            saved = vir_saved[col]
-            missed = vir_missed[col]
-            net = saved - missed
-            n_l = vir_n_losers[col]
-            n_w = vir_n_winners[col]
-            if n_l or n_w:
-                impact_str = (
-                    f"Virtual: would have saved Rs.{saved:,.0f} on {n_l} loser(s), "
-                    f"missed Rs.{missed:,.0f} on {n_w} winner(s), net Rs.{net:+,.0f}"
-                )
-            else:
-                impact_str = "Virtual: no bearish-signalled trades taken"
-            scoring[key]["impact"] = impact_str
-            scoring[key]["impact_value"] = net
-            scoring[key]["comments"] = _SIGNAL_COMMENTS.get(col, "")
+    # Attach pooled virtual impact to scoring entries after all arms are read.
+    for col in signal_cols:
+        key = f"soft:{col}"
+        if key not in scoring:
+            continue
+        saved = vir_saved[col]
+        missed = vir_missed[col]
+        net = saved - missed
+        n_l = vir_n_losers[col]
+        n_w = vir_n_winners[col]
+        if n_l or n_w:
+            impact_str = (
+                f"Virtual: would have saved Rs.{saved:,.0f} on {n_l} loser(s), "
+                f"missed Rs.{missed:,.0f} on {n_w} winner(s), net Rs.{net:+,.0f}"
+            )
+        else:
+            impact_str = "Virtual: no bearish-signalled trades taken"
+        scoring[key]["impact"] = impact_str
+        scoring[key]["impact_value"] = net
+        scoring[key]["comments"] = _SIGNAL_COMMENTS.get(col, "")
 
     for key, v in scoring.items():
         if v["type"] != "soft":
@@ -819,10 +829,10 @@ def score_hard_signals_daily(target_date: date) -> dict:
 
     # ------------------------------------------------------------------
     # Step 1: Collect all TRADED trades across experiments for this date,
-    # keyed by (signal_time, index, side) so we can look up outcomes for
-    # cross-experiment impact attribution.
+    # keyed by signal_id with per-arm P&L so parallel arms do not overwrite
+    # each other and outcomes can be compared without tag collisions.
     # ------------------------------------------------------------------
-    traded_lookup = {}  # (signal_time, index, side) -> net_pnl
+    traded_lookup: dict[str, dict[str, float]] = {}  # signal_id -> {tag: net_pnl}
     for tag in EXPERIMENTS:
         sig_path = BASE / f"live_paper_trade_log_{tag}_signals.csv"
         trd_path = BASE / f"live_paper_trade_log_{tag}.csv"
@@ -850,24 +860,24 @@ def score_hard_signals_daily(target_date: date) -> dict:
             suffixes=("", "_trade")
         )
         for _, row in merged.iterrows():
-            key = (
-                row["signal_time"].strftime("%Y-%m-%d %H:%M:%S")
-                if pd.notna(row.get("signal_time")) else "",
-                str(row.get("index", "")),
-                str(row.get("side", "")),
-            )
+            sid = row.get("signal_id")
+            if pd.isna(sid) or str(sid).strip() == "":
+                continue
             pnl = row.get("net_pnl")
             try:
                 pnl = float(pnl) if pd.notna(pnl) else 0.0
             except (TypeError, ValueError):
                 pnl = 0.0
-            traded_lookup[key] = pnl
+            traded_lookup.setdefault(str(sid), {})[tag] = pnl
 
     # ------------------------------------------------------------------
     # Step 2: For each blocked trade, check if the same signal was taken
     # in another experiment — if so, the hard filter's real impact is the
-    # P&L that was avoided (or missed) by not taking it.
+    # P&L that was avoided (or missed) by not taking it. Count each unique
+    # blocked signal once per filter so parallel arms cannot double-count
+    # the same source trade.
     # ------------------------------------------------------------------
+    seen_attr_signals: dict[str, set] = {}
     for tag in EXPERIMENTS:
         sig_path = BASE / f"live_paper_trade_log_{tag}_signals.csv"
         sig = _read_csv(sig_path)
@@ -895,24 +905,28 @@ def score_hard_signals_daily(target_date: date) -> dict:
                 }
             scoring[key]["blocked"] += 1
 
-            # Cross-experiment lookup: same signal_time + index + side
-            st = row.get("signal_time")
-            idx = row.get("index")
-            side = row.get("side")
-            lookup_key = (
-                st.strftime("%Y-%m-%d %H:%M:%S") if pd.notna(st) else "",
-                str(idx), str(side),
-            )
-            other_pnl = traded_lookup.get(lookup_key)
-            if other_pnl is not None:
-                if other_pnl < 0:
-                    # Blocked a losing trade — hard filter saved money
-                    scoring[key]["real_saved"] += abs(other_pnl)
-                    scoring[key]["n_real_losers"] += 1
-                elif other_pnl > 0:
-                    # Blocked a winning trade — hard filter missed profit
-                    scoring[key]["real_missed"] += other_pnl
-                    scoring[key]["n_real_winners"] += 1
+            # Cross-experiment lookup by signal_id, excluding the blocking arm.
+            sid = row.get("signal_id")
+            if pd.isna(sid) or str(sid).strip() == "":
+                continue
+            sid = str(sid)
+            by_tag = traded_lookup.get(sid) or {}
+            other_pnls = [p for t, p in by_tag.items() if t != tag]
+            if not other_pnls:
+                continue
+            seen = seen_attr_signals.setdefault(reason, set())
+            if sid in seen:
+                continue
+            seen.add(sid)
+            other_pnl = sum(other_pnls) / len(other_pnls)
+            if other_pnl < 0:
+                # Blocked a losing trade — hard filter saved money
+                scoring[key]["real_saved"] += abs(other_pnl)
+                scoring[key]["n_real_losers"] += 1
+            elif other_pnl > 0:
+                # Blocked a winning trade — hard filter missed profit
+                scoring[key]["real_missed"] += other_pnl
+                scoring[key]["n_real_winners"] += 1
 
     # ------------------------------------------------------------------
     # Step 3: Finalize scoring entries.
@@ -1021,6 +1035,51 @@ def _quality_bucket_stats(merged: pd.DataFrame, label_col: str) -> dict:
     return out
 
 
+_POOLED_TAG_PRIORITY = ("expE", "expD", "expC")
+
+
+def _dedupe_pooled_signal_frames(frames: list, label_col: str) -> pd.DataFrame:
+    """Collapse per-arm rows to one row per underlying signal_id.
+
+    The same market signal is logged by expC/expD/expE. Pooling raw rows
+    multiplies one signal by the number of arms. Keep one label per signal_id
+    (richest arm first) and average any available trade outcomes across arms so
+    each signal contributes once.
+    """
+    cols = ["signal_id", label_col, "_net_r", "_net_pnl"]
+    if not frames:
+        return pd.DataFrame(columns=cols)
+    framed = pd.concat(frames, ignore_index=True)
+    if framed.empty or "signal_id" not in framed.columns:
+        return framed.reindex(columns=cols)
+    prio = {tag: idx for idx, tag in enumerate(_POOLED_TAG_PRIORITY)}
+    framed = framed.copy()
+    if "_tag" in framed.columns:
+        framed["_prio"] = framed["_tag"].astype(str).map(
+            lambda t: prio.get(t, len(prio)))
+    else:
+        framed["_prio"] = len(prio)
+    framed = framed.sort_values("_prio", kind="stable")
+    rows = []
+    for sid, grp in framed.groupby("signal_id", sort=False):
+        label = None
+        for val in grp[label_col].tolist():
+            if pd.notna(val) and str(val).strip() != "":
+                label = val
+                break
+        if label is None:
+            continue
+        r_vals = pd.to_numeric(grp["_net_r"], errors="coerce").dropna()
+        p_vals = pd.to_numeric(grp["_net_pnl"], errors="coerce").dropna()
+        rows.append({
+            "signal_id": sid,
+            label_col: label,
+            "_net_r": float(r_vals.mean()) if len(r_vals) else float("nan"),
+            "_net_pnl": float(p_vals.mean()) if len(p_vals) else float("nan"),
+        })
+    return pd.DataFrame(rows, columns=cols)
+
+
 def signal_quality_outcome_eval(target_date: date,
                                 window_days: int = QUALITY_EVAL_WINDOW_DAYS) -> dict:
     """Compare trade outcome R by signal_quality and vol_timing buckets.
@@ -1102,13 +1161,14 @@ def signal_quality_outcome_eval(target_date: date,
                 continue
             stats = _quality_bucket_stats(valid, col)
             res["bucket_stats"][col]["per_tag"][tag] = stats
-            pooled_frames[col].append(
-                valid[["signal_id", col, "_net_r", "_net_pnl"]])
+            part = valid[["signal_id", col, "_net_r", "_net_pnl"]].copy()
+            part["_tag"] = tag
+            pooled_frames[col].append(part)
 
     for col in ("signal_quality", "vol_timing_signal"):
         res["live_days"][f"POOLED:{col}"] = len(pooled_dates[col])
         if pooled_frames[col]:
-            framed = pd.concat(pooled_frames[col], ignore_index=True)
+            framed = _dedupe_pooled_signal_frames(pooled_frames[col], col)
             res["bucket_stats"][col]["pooled"] = _quality_bucket_stats(
                 framed, col)
         else:

@@ -2186,6 +2186,317 @@ def test_failed_gap_backtest_default_cutoff_and_eod():
           str(mod.backtest_failed_gap(late_df, "NIFTY", gap_min_pct=0.10)))
 
 
+def test_daily_report_pooled_signal_quality_dedup():
+    """Pooled signal-quality stats must count each signal_id once across arms."""
+    import daily_report as dr
+    import shutil
+    from datetime import date
+
+    old_base = dr.BASE
+    tmpdir = Path(tempfile.mkdtemp(prefix="dr_pooled_"))
+    try:
+        dr.BASE = tmpdir
+        def sig_frame(rows):
+            return pd.DataFrame(rows)
+        sig_c = sig_frame([
+            {"signal_id": "s1", "signal_time": "2026-12-30 10:00:00",
+             "signal_quality": "NEGATIVE", "vol_timing_signal": "NEUTRAL"},
+            {"signal_id": "s2", "signal_time": "2026-12-30 11:00:00",
+             "signal_quality": "NEUTRAL", "vol_timing_signal": "NEUTRAL"},
+        ])
+        sig_d = sig_frame([
+            {"signal_id": "s1", "signal_time": "2026-12-30 10:00:00",
+             "signal_quality": "NEGATIVE", "vol_timing_signal": "POSITIVE"},
+            {"signal_id": "s2", "signal_time": "2026-12-30 11:00:00",
+             "signal_quality": "POSITIVE", "vol_timing_signal": "POSITIVE"},
+        ])
+        sig_e = sig_frame([
+            {"signal_id": "s1", "signal_time": "2026-12-30 10:00:00",
+             "signal_quality": "NEGATIVE", "vol_timing_signal": "POSITIVE"},
+            {"signal_id": "s2", "signal_time": "2026-12-30 11:00:00",
+             "signal_quality": "POSITIVE", "vol_timing_signal": "POSITIVE"},
+        ])
+        trd_c = pd.DataFrame([{
+            "signal_id": "s1", "entry_time": "2026-12-30 10:00:00",
+            "net_r": -1.0, "net_pnl": -1000.0}])
+        trd_d = pd.DataFrame([{
+            "signal_id": "s1", "entry_time": "2026-12-30 10:00:00",
+            "net_r": 1.0, "net_pnl": 1000.0}])
+        trd_e = pd.DataFrame([{
+            "signal_id": "s1", "entry_time": "2026-12-30 10:00:00",
+            "net_r": 3.0, "net_pnl": 3000.0}])
+        for tag, sig, trd in (("expC", sig_c, trd_c),
+                              ("expD", sig_d, trd_d),
+                              ("expE", sig_e, trd_e)):
+            sig.to_csv(tmpdir / f"live_paper_trade_log_{tag}_signals.csv",
+                       index=False)
+            trd.to_csv(tmpdir / f"live_paper_trade_log_{tag}.csv", index=False)
+
+        res = dr.signal_quality_outcome_eval(date(2026, 12, 30))
+        pooled = res["pooled_signal_quality"]
+        total_signals = sum(v["signals"] for v in pooled.values())
+        check("pooled quality: unique signal_ids counted once (2 not 6)",
+              total_signals == 2, str(pooled))
+        check("pooled quality: richest-arm label wins (expE POSITIVE)",
+              pooled["POSITIVE"]["signals"] == 1
+              and pooled["NEGATIVE"]["signals"] == 1
+              and pooled["NEUTRAL"]["signals"] == 0,
+              str(pooled))
+        neg = pooled["NEGATIVE"]
+        check("pooled quality: outcome averaged across arms trading s1",
+              neg["traded"] == 1
+              and abs(neg["avg_r"] - 1.0) < 1e-9
+              and abs(neg["total_pnl"] - 1000.0) < 1e-9,
+              str(neg))
+    finally:
+        dr.BASE = old_base
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_daily_report_hard_scoring_signal_id_and_dedupe():
+    """Hard matching uses signal_id, keeps per-arm outcomes, and counts each
+    blocked signal once per filter across parallel arms."""
+    import daily_report as dr
+    import shutil
+    from datetime import date
+
+    old_base = dr.BASE
+    tmpdir = Path(tempfile.mkdtemp(prefix="dr_hard_fix_"))
+    try:
+        dr.BASE = tmpdir
+        bnf = "BANKNIFTY:20261228:1030"
+        nif = "NIFTY:20261228:1045"
+        sig_c = pd.DataFrame([
+            {"signal_id": bnf, "signal_time": "2026-12-28 10:30:00",
+             "index": "BANKNIFTY", "side": "LONG",
+             "decision": "TRADED", "skip_reason": ""},
+            {"signal_id": nif, "signal_time": "2026-12-28 10:45:00",
+             "index": "NIFTY", "side": "LONG",
+             "decision": "TRADED", "skip_reason": ""},
+        ])
+        sig_d = pd.DataFrame([
+            {"signal_id": bnf, "signal_time": "2026-12-28 10:30:00",
+             "index": "BANKNIFTY", "side": "LONG",
+             "decision": "SKIPPED", "skip_reason": "body_filter"},
+            {"signal_id": nif, "signal_time": "2026-12-28 10:45:00",
+             "index": "NIFTY", "side": "LONG",
+             "decision": "TRADED", "skip_reason": ""},
+        ])
+        sig_e = pd.DataFrame([
+            {"signal_id": bnf, "signal_time": "2026-12-28 10:30:00",
+             "index": "BANKNIFTY", "side": "LONG",
+             "decision": "SKIPPED", "skip_reason": "body_filter"},
+            {"signal_id": nif, "signal_time": "2026-12-28 10:45:00",
+             "index": "NIFTY", "side": "LONG",
+             "decision": "SKIPPED", "skip_reason": "volume_filter"},
+        ])
+        trd_c = pd.DataFrame([
+            {"signal_id": bnf, "entry_time": "2026-12-28 10:30:00",
+             "net_pnl": -10000.0},
+            {"signal_id": nif, "entry_time": "2026-12-28 10:45:00",
+             "net_pnl": -8000.0},
+        ])
+        trd_d = pd.DataFrame([
+            {"signal_id": nif, "entry_time": "2026-12-28 10:45:00",
+             "net_pnl": 200.0},
+        ])
+        for tag, sig, trd in (("expC", sig_c, trd_c),
+                              ("expD", sig_d, trd_d)):
+            sig.to_csv(tmpdir / f"live_paper_trade_log_{tag}_signals.csv",
+                       index=False)
+            trd.to_csv(tmpdir / f"live_paper_trade_log_{tag}.csv", index=False)
+        sig_e.to_csv(tmpdir / "live_paper_trade_log_expE_signals.csv",
+                     index=False)
+
+        scoring = dr.score_hard_signals_daily(date(2026, 12, 28))
+        body = scoring["hard:body_filter"]
+        check("hard scoring fix: same blocked signal not double-counted",
+              body["blocked"] == 2 and body["real_saved"] == 10000.0
+              and body["n_real_losers"] == 1,
+              str(body))
+        vol = scoring["hard:volume_filter"]
+        check("hard scoring fix: per-arm outcomes averaged, not overwritten",
+              vol["blocked"] == 1
+              and abs(vol["real_saved"] - 3900.0) < 1e-9
+              and vol["n_real_losers"] == 1,
+              str(vol))
+    finally:
+        dr.BASE = old_base
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_daily_report_soft_impact_accumulates_across_arms():
+    """Soft virtual impact must sum all experiments, not only the last arm."""
+    import daily_report as dr
+    import shutil
+    from datetime import date
+
+    old_base = dr.BASE
+    tmpdir = Path(tempfile.mkdtemp(prefix="dr_soft_imp_"))
+    try:
+        dr.BASE = tmpdir
+        rows = {
+            "expC": ("s_c", "2026-12-28 10:00:00", "LOSS", -1.0, -1000.0),
+            "expD": ("s_d", "2026-12-28 11:00:00", "TRAIL", 0.5, 500.0),
+            "expE": ("s_e", "2026-12-28 12:00:00", "LOSS", -1.0, -200.0),
+        }
+        for tag, (sid, ts, outcome, nr, pnl) in rows.items():
+            pd.DataFrame([{
+                "signal_id": sid, "signal_time": ts, "side": "LONG",
+                "pcr_oi": 1.2, "gex_regime": "positive",
+            }]).to_csv(tmpdir / f"live_paper_trade_log_{tag}_signals.csv",
+                       index=False)
+            pd.DataFrame([{
+                "signal_id": sid, "entry_time": ts, "outcome": outcome,
+                "net_r": nr, "net_pnl": pnl,
+            }]).to_csv(tmpdir / f"live_paper_trade_log_{tag}.csv", index=False)
+
+        scoring = dr.score_soft_signals_daily(date(2026, 12, 28))
+        pcr = scoring["soft:pcr_oi"]
+        check("soft impact fix: calls pooled across all 3 arms",
+              pcr["calls"] == 3 and pcr["correct"] == 2
+              and pcr["incorrect"] == 1, str(pcr))
+        check("soft impact fix: saved/missed summed across arms",
+              pcr["impact_value"] == 700.0
+              and abs(pcr["impact_value"] - 700.0) < 1e-9
+              and "saved Rs.1,200 on 2 loser" in pcr["impact"]
+              and "missed Rs.500 on 1 winner" in pcr["impact"],
+              pcr.get("impact"))
+    finally:
+        dr.BASE = old_base
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_main_bot_day_roll_resets_soft_shadow_state():
+    """Main bot day roll must clear breadth/soft/shadow state like expE."""
+    import threading
+    from types import SimpleNamespace
+    from datetime import date
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "live_kite_api_paper_trading.py")
+    spec = importlib.util.spec_from_file_location("day_roll_main_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["day_roll_main_mod"] = mod
+    spec.loader.exec_module(mod)
+
+    d = SimpleNamespace()
+    d.lock = threading.Lock()
+    d.indices = ["NIFTY", "BANKNIFTY"]
+    d.capital = 500000.0
+    d.cfg = SimpleNamespace(max_daily_loss_pct=0.035)
+    d.current_day = date(2026, 12, 30)
+    d.trades_today = 3
+    d.day_start_capital = 490000.0
+    d.day_realized_pnl = 10000.0
+    d.trading_halted_today = True
+    d.halt_reason = "daily_loss"
+    d._pending_halt_flatten = True
+    d._halt_flatten_attempt = 1
+    d._force_reconnects_today = 2
+    d._force_reconnect_cap_alerted = True
+    d._day_session_start = None
+    d._day_session_end = None
+    d._day_reconnects = 1
+    d._day_rest_fallbacks = 1
+    d._day_reprimes = 1
+    d._day_warmup_misses = 1
+    d._day_missed_candles = 1
+    d._day_drift_bars = 1
+    d._day_drift_dhigh = 1.0
+    d._day_drift_dlow = 1.0
+    d._day_reconcile_bars = 1
+    d._day_reconcile_misses = 1
+    d._day_equity_peak = 500000.0
+    d._day_max_dd = 0.0
+    d._day_max_dd_pct = 0.0
+    d._day_open_gap = {}
+    d._today_open = {}
+    d._path_last_sample = {}
+    d._day_stats = lambda day: (3, 10000.0)
+    d._notify = lambda *a, **k: None
+    d._close_shadow_hedges = lambda *a, **k: None
+    d._fg_force_close_all = lambda *a, **k: None
+    d._write_daily_row = lambda day: None
+    # Stale state from the closing session.
+    d.constituent_breadth_history = {i: "stale" for i in d.indices}
+    d._last_breadth_history_key = {i: "stale" for i in d.indices}
+    d.soft_latest = {i: {"stale": 1} for i in d.indices}
+    d.soft_signal_latest = {i: {"stale": 1} for i in d.indices}
+    d.arbitrage_latest = {i: {"stale": 1} for i in d.indices}
+    d.basket_hedge_latest = {i: {"stale": 1} for i in d.indices}
+    d.whiplash_latest = {i: {"stale": 1} for i in d.indices}
+    d.shadow_hedge_active = {i: {"stale": 1} for i in d.indices}
+    d.shadow_hedge_closed_history = [{"stale": 1}]
+    d.shadow_hedge_latest = {i: {"stale": 1} for i in d.indices}
+    d._last_option_positioning_fetch = "stale"
+    d._last_flow_attempt_date = "stale"
+    for name in ("_fg_state", "_fg_day_open", "_fg_gap_pct", "_fg_morning_high",
+                 "_fg_mc_low", "_fg_failure_time", "_fg_signal_time",
+                 "_fg_signal_close", "_fg_stop", "_fg_entry_price",
+                 "_fg_entry_time"):
+        setattr(d, name, {i: "stale" for i in d.indices})
+    d.india_vix = 15.0
+    d.vix_prev_close = 14.0
+
+    old_now = mod.now_ist
+    try:
+        mod.now_ist = lambda: datetime(2026, 12, 31, 9, 0, 0)
+        mod.LivePaperTrader._roll_day_if_needed(d)
+        check("day roll fix: new session date",
+              d.current_day == date(2026, 12, 31), str(d.current_day))
+        check("day roll fix: breadth history reset",
+              all(not d.constituent_breadth_history[i] for i in d.indices)
+              and all(d._last_breadth_history_key[i] is None
+                      for i in d.indices),
+              str(d.constituent_breadth_history))
+        check("day roll fix: soft/arb/basket/whiplash latest reset",
+              all(d.soft_latest[i] == {} and d.soft_signal_latest[i] == {}
+                  and d.arbitrage_latest[i] == {}
+                  and d.basket_hedge_latest[i] == {}
+                  and d.whiplash_latest[i] == {} for i in d.indices),
+              str(d.soft_latest))
+        check("day roll fix: shadow hedge state reset",
+              all(d.shadow_hedge_active[i] is None for i in d.indices)
+              and d.shadow_hedge_closed_history == []
+              and all(d.shadow_hedge_latest[i] == {} for i in d.indices),
+              str(d.shadow_hedge_closed_history))
+        check("day roll fix: option/flow fetch markers reset",
+              d._last_option_positioning_fetch is None
+              and d._last_flow_attempt_date is None,
+              f"{d._last_option_positioning_fetch}/{d._last_flow_attempt_date}")
+    finally:
+        mod.now_ist = old_now
+
+
+def test_daily_report_arm_start_capital_derivation():
+    """arm_daily derives start capital when the daily CSV lacks balance."""
+    import daily_report as dr
+    import shutil
+    from datetime import date
+
+    old_base = dr.BASE
+    tmpdir = Path(tempfile.mkdtemp(prefix="dr_bal_"))
+    try:
+        dr.BASE = tmpdir
+        daily = pd.DataFrame([{
+            "day": "2026-12-30", "day_pnl": 13422.45,
+            "end_capital": 502178.08, "halted": False,
+        }])
+        daily.to_csv(tmpdir / "daily.csv", index=False)
+        res = dr.arm_daily(tmpdir / "missing_trades.csv",
+                           tmpdir / "missing_signals.csv",
+                           tmpdir / "daily.csv", "expC",
+                           date(2026, 12, 30))
+        check("arm_daily fix: start capital derived from end - day P&L",
+              res["day_start_capital"] is not None
+              and abs(res["day_start_capital"] - 488755.63) < 0.01,
+              str(res["day_start_capital"]))
+    finally:
+        dr.BASE = old_base
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def main():
     test_option_movement_and_flow()
     test_basis_arbitrage()
@@ -2218,6 +2529,11 @@ def main():
     test_daily_report_soft_short_inversion_and_signed_impact()
     test_daily_report_hard_scoring_includes_aborted()
     test_failed_gap_backtest_default_cutoff_and_eod()
+    test_daily_report_pooled_signal_quality_dedup()
+    test_daily_report_hard_scoring_signal_id_and_dedupe()
+    test_daily_report_soft_impact_accumulates_across_arms()
+    test_main_bot_day_roll_resets_soft_shadow_state()
+    test_daily_report_arm_start_capital_derivation()
     if FAILS:
         print(f"\n{len(FAILS)} FAILED: {FAILS}")
         return 1

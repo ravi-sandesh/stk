@@ -6426,12 +6426,29 @@ class LivePaperTrader:
                     self._fg_stop[_i] = None
                     self._fg_entry_price[_i] = None
                     self._fg_entry_time[_i] = None
+                # Soft observability: reset per-session breadth history / alerts.
+                self.constituent_breadth_history = {
+                    i: deque(maxlen=max(SOFT_BREADTH_WINDOWS))
+                    for i in self.indices
+                }
+                self._last_breadth_history_key = {
+                    i: None for i in self.indices
+                }
+                self.soft_latest = {i: {} for i in self.indices}
                 self.soft_signal_latest = {i: {} for i in self.indices}
                 try:
                     if self.india_vix is not None:
                         self.vix_prev_close = float(self.india_vix)
                 except Exception:
                     pass
+                self.arbitrage_latest = {i: {} for i in self.indices}
+                self.basket_hedge_latest = {i: {} for i in self.indices}
+                self.whiplash_latest = {i: {} for i in self.indices}
+                self.shadow_hedge_active = {i: None for i in self.indices}
+                self.shadow_hedge_closed_history = []
+                self.shadow_hedge_latest = {i: {} for i in self.indices}
+                self._last_option_positioning_fetch = None
+                self._last_flow_attempt_date = None
                 self._last_daily_write = now_ist()
                 logging.info("[DAY] New session %s | capital Rs.%.2f | daily loss limit Rs.%.2f",
                              today, self.capital,
