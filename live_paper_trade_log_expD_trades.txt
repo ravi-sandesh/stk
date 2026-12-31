@@ -300,3 +300,45 @@ P&L
   Net             : Rs.-1,354.00
   Balance         : Rs.469,826.61
 
+==============================================================================
+TRADE 2026-12-28 10:45:00 -> 2026-12-28 11:30:03  [STAGNATION]  NIFTY
+==============================================================================
+Option bought   : NIFTY2710525350CE  (CE, strike 25350, expiry 2027-01-05)
+Signal          : LONG on the 2026-12-28 10:30:00 candle (15m; closes 10:45 IST)
+Spot at signal  : Rs.25,333.20
+Premium         : quote Rs.222.75 + slippage Rs.0.10 = fill Rs.222.85
+Size            : 7 lot(s) x 65 = 455 qty (risk budget Rs.8,750)
+
+WHY THIS OPTION
+  - Close broke above the active mother-candle high Rs.25318.10
+  - Prior close was below that high (first break), EMA50 trend UP
+  - Strike 25350 = nearest ATM to spot Rs.25,333.20 (step 50)
+  - Expiry 2027-01-05 (8 day(s) out; min 3)
+  - Breakout body 1.02x the prior 8-bar average (min 1.00) -> PASS
+  - ATR(14) 48.38 index points; premium Rs.222.85 = 4.61x ATR (min 2.5)
+  - ADX(14) 23.3 (heavy-trend gate: above 45 -> PAPER, below -> LIVE)
+  - India VIX 13.17 (min 10.0)
+  - Mode LIVE
+
+LEVELS
+  Stop-loss       : Rs.205.02  (-8.0% from entry)
+  Target          : Rs.289.70  (+30.0% from entry)
+  Scale trigger   : Rs.267.42  (+20.0% from entry)  [ARMED]
+
+WHAT HAPPENED
+  High water      : Rs.235.45  (+5.7%)
+  Low water       : Rs.213.15  (-4.4%)
+  Target met      : NO
+  Scale level hit : NO
+
+WHY IT WAS SOLD
+  stagnation stop (unscaled, below +1R after 45 min)
+  Exit fill       : Rs.224.00  (+0.5% vs entry)
+
+P&L
+  Gross           : Rs.523.25
+  Fees            : Rs.288.60
+  Slippage        : Rs.91.00  (entry+exit, already inside gross)
+  Net             : Rs.234.65
+  Balance         : Rs.470,061.26
+

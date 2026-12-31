@@ -1296,3 +1296,176 @@ P&L
   Net             : Rs.-9,045.98
   Balance         : Rs.515,826.57
 
+==============================================================================
+TRADE 2026-12-28 10:45:00 -> 2026-12-28 11:43:56  [LOSS]  NIFTY
+==============================================================================
+Option bought   : NIFTY2710525350CE  (CE, strike 25350, expiry 2027-01-05)
+Signal          : LONG on the 2026-12-28 10:30:00 candle (15m; closes 10:45 IST)
+Spot at signal  : Rs.25,333.20
+Premium         : quote Rs.222.75 + slippage Rs.0.10 = fill Rs.222.85
+Size            : 6 lot(s) x 65 = 390 qty (risk budget Rs.8,750)
+
+WHY THIS OPTION
+  - Close broke above the active mother-candle high Rs.25318.10
+  - Prior close was below that high (first break), EMA50 trend UP
+  - Strike 25350 = nearest ATM to spot Rs.25,333.20 (step 50)
+  - Expiry 2027-01-05 (8 day(s) out; min 3)
+  - Breakout body 1.02x the prior 8-bar average (min 0.60) -> PASS
+  - ATR(14) 48.38 index points; premium Rs.222.85 = 4.61x ATR (min 2.5)
+  - ADX(14) 23.3 (heavy-trend gate: above 35 -> PAPER, below -> LIVE)
+  - India VIX 13.17 (min 10.0)
+  - Mode LIVE
+
+LEVELS
+  Stop-loss       : Rs.200.56  (-10.0% from entry)
+  Target          : Rs.289.70  (+30.0% from entry)
+  Scale trigger   : Rs.267.42  (+20.0% from entry)  [ARMED]
+
+WHAT HAPPENED
+  High water      : Rs.235.45  (+5.7%)
+  Low water       : Rs.200.10  (-10.2%)
+  Target met      : NO
+  Scale level hit : NO
+
+WHY IT WAS SOLD
+  stop-loss hit at Rs.200.56
+  Exit fill       : Rs.200.95  (-9.8% vs entry)
+
+P&L
+  Gross           : Rs.-8,541.00
+  Fees            : Rs.236.85
+  Slippage        : Rs.78.00  (entry+exit, already inside gross)
+  Net             : Rs.-8,777.85
+  Balance         : Rs.507,048.71
+
+==============================================================================
+TRADE 2026-12-28 10:45:00 -> 2026-12-28 12:12:40  [LOSS]  BANKNIFTY
+==============================================================================
+Option bought   : BANKNIFTY27JAN63100CE  (CE, strike 63100, expiry 2027-01-25)
+Signal          : LONG on the 2026-12-28 10:30:00 candle (15m; closes 10:45 IST)
+Spot at signal  : Rs.63,079.75
+Premium         : quote Rs.1,319.60 + slippage Rs.0.10 = fill Rs.1,319.70
+Size            : 2 lot(s) x 30 = 60 qty (risk budget Rs.9,100)
+
+WHY THIS OPTION
+  - Close broke above the active mother-candle high Rs.63049.65
+  - Prior close was below that high (first break), EMA50 trend UP
+  - Strike 63100 = nearest ATM to spot Rs.63,079.75 (step 100)
+  - Expiry 2027-01-25 (28 day(s) out; min 3)
+  - Breakout body 0.80x the prior 8-bar average (min 0.60) -> PASS
+  - ATR(14) 167.97 index points; premium Rs.1,319.70 = 7.86x ATR (min 2.5)
+  - ADX(14) 22.5 (heavy-trend gate: above 35 -> PAPER, below -> LIVE)
+  - India VIX 13.17 (min 10.0)
+  - Mode LIVE
+
+LEVELS
+  Stop-loss       : Rs.1,187.73  (-10.0% from entry)
+  Target          : Rs.1,715.61  (+30.0% from entry)
+  Scale trigger   : Rs.1,583.64  (+20.0% from entry)  [ARMED]
+
+WHAT HAPPENED
+  High water      : Rs.1,378.00  (+4.4%)
+  Low water       : Rs.1,161.95  (-12.0%)
+  Target met      : NO
+  Scale level hit : NO
+
+WHY IT WAS SOLD
+  stop-loss hit at Rs.1187.73
+  Halt leg state  : red Rs.-9,465.00 at the trip (mark Rs.1,161.95, high water Rs.1,378.00); flattened at Rs.1,155.30
+  Gap through the stop: the first tick at or below Rs.1,187.73 was Rs.1,155.30.
+  Exit fill       : Rs.1,155.30  (-12.5% vs entry)
+
+P&L
+  Gross           : Rs.-9,864.00
+  Fees            : Rs.215.99
+  Slippage        : Rs.12.00  (entry+exit, already inside gross)
+  Net             : Rs.-10,079.99
+  Balance         : Rs.496,968.73
+
+==============================================================================
+TRADE 2026-12-29 13:15:00 -> 2026-12-29 13:53:05  [LOSS]  NIFTY
+==============================================================================
+Option bought   : NIFTY2710525200PE  (PE, strike 25200, expiry 2027-01-05)
+Signal          : SHORT on the 2026-12-29 13:00:00 candle (15m; closes 13:15 IST)
+Spot at signal  : Rs.25,192.30
+Premium         : quote Rs.141.20 + slippage Rs.0.10 = fill Rs.141.30
+Size            : 9 lot(s) x 65 = 585 qty (risk budget Rs.8,750)
+
+WHY THIS OPTION
+  - Close broke below the active mother-candle low Rs.25200.55
+  - Prior close was above that low (first break), EMA50 trend DOWN
+  - Strike 25200 = nearest ATM to spot Rs.25,192.30 (step 50)
+  - Expiry 2027-01-05 (7 day(s) out; min 3)
+  - Breakout body 0.74x the prior 8-bar average (min 0.60) -> PASS
+  - ATR(14) 36.38 index points; premium Rs.141.30 = 3.88x ATR (min 2.5)
+  - ADX(14) 29.3 (heavy-trend gate: above 35 -> PAPER, below -> LIVE)
+  - India VIX 13.16 (min 10.0)
+  - Mode LIVE
+
+LEVELS
+  Stop-loss       : Rs.127.17  (-10.0% from entry)
+  Target          : Rs.183.69  (+30.0% from entry)
+  Scale trigger   : Rs.169.56  (+20.0% from entry)  [ARMED]
+
+WHAT HAPPENED
+  High water      : Rs.145.75  (+3.1%)
+  Low water       : Rs.123.95  (-12.3%)
+  Target met      : NO
+  Scale level hit : NO
+
+WHY IT WAS SOLD
+  stop-loss hit at Rs.127.17
+  Exit fill       : Rs.127.65  (-9.7% vs entry)
+
+P&L
+  Gross           : Rs.-7,985.25
+  Fees            : Rs.227.84
+  Slippage        : Rs.117.00  (entry+exit, already inside gross)
+  Net             : Rs.-8,213.09
+  Balance         : Rs.488,755.64
+
+==============================================================================
+TRADE 2026-12-30 12:15:00 -> 2026-12-30 14:01:02  [TRAIL]  BANKNIFTY
+==============================================================================
+Option bought   : BANKNIFTY27JAN62800PE  (PE, strike 62800, expiry 2027-01-25)
+Signal          : SHORT on the 2026-12-30 12:00:00 candle (15m; closes 12:15 IST)
+Spot at signal  : Rs.62,774.95
+Premium         : quote Rs.847.75 + slippage Rs.0.10 = fill Rs.847.85
+Size            : 4 lot(s) x 30 = 120 qty (risk budget Rs.9,100)
+
+WHY THIS OPTION
+  - Close broke below the active mother-candle low Rs.62864.50
+  - Prior close was above that low (first break), EMA50 trend DOWN
+  - Strike 62800 = nearest ATM to spot Rs.62,774.95 (step 100)
+  - Expiry 2027-01-25 (26 day(s) out; min 3)
+  - Breakout body 1.98x the prior 8-bar average (min 0.60) -> PASS
+  - ATR(14) 149.27 index points; premium Rs.847.85 = 5.68x ATR (min 2.5)
+  - ADX(14) 22.9 (heavy-trend gate: above 35 -> PAPER, below -> LIVE)
+  - India VIX 13.0 (min 10.0)
+  - Mode LIVE
+
+LEVELS
+  Stop-loss       : Rs.763.07  (-10.0% from entry)
+  Stop at exit    : Rs.1,006.50  (+18.7% from entry)  [moved after scaling]
+  Target          : Rs.1,102.21  (+30.0% from entry)
+  Scale trigger   : Rs.1,017.42  (+20.0% from entry)  [ARMED]
+
+WHAT HAPPENED
+  High water      : Rs.1,074.50  (+26.7%)
+  Low water       : Rs.847.75  (-0.0%)
+  Target met      : NO
+  Scale level hit : YES at 2026-12-30 13:22:19
+  Scaled in       : +1 lot(s) at Rs.1,017.75; stop moved to Rs.1,006.50
+
+WHY IT WAS SOLD
+  trailing stop at Rs.1006.50 (gave back 30% of the Rs.226.65 peak gain)
+  Ratchet         : peak Rs.1,074.50 -> exit Rs.1,005.10; gave back 30.6% of the peak gain (cap 30%)
+  Exit fill       : Rs.1,005.10  (+18.5% vs entry)
+
+P&L
+  Gross           : Rs.13,773.00
+  Fees            : Rs.350.55
+  Slippage        : Rs.24.00  (entry+exit, already inside gross)
+  Net             : Rs.13,422.45
+  Balance         : Rs.502,178.08
+
