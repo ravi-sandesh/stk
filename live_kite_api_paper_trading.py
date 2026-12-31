@@ -5747,7 +5747,7 @@ class LivePaperTrader:
           failed -> signaled (first 15m close below the 09:30 mother-bar low;
                               signal logged, entry pending at next bar open)
           signaled -> in_trade (enter at this bar's open; stop = morning high)
-          in_trade -> done (stop hit: high >= stop; or EOD close at 15:30)
+          in_trade -> done (stop hit: high >= stop; or EOD close at 15:15)
           done -> (no more signals today)
 
         Log-only: writes to separate virtual signal/trade CSVs, never touches
@@ -5793,19 +5793,30 @@ class LivePaperTrader:
             state = self._fg_state[index]
             cutoff = self.cfg.fg_last_signal_time
 
+            # Capture the 09:30 mother-bar low whether still armed or already
+            # failed on the 09:15 bar (the bar before the mother bar).
+            if state in ("armed", "failed") and candle_start.time() == dtime(9, 30):
+                self._fg_mc_low[index] = low
+
             if state in (None, "idle"):
-                # Arm on gap-up at the 09:15 bar.
+                # Arm on gap-up at the 09:15 bar. If that same bar also closes
+                # below the day open, failure is already established; the
+                # 09:30 mother bar is still captured above on the next bar.
                 if (candle_start.time() == dtime(9, 15)
                         and gap_pct is not None
                         and gap_pct >= self.cfg.fg_gap_min_pct):
-                    self._fg_state[index] = "armed"
-                    logging.debug("[FG-SHADOW] %s armed: gap up %.2f%% at 09:15",
-                                  index, gap_pct)
+                    if day_open is not None and close < day_open:
+                        self._fg_state[index] = "failed"
+                        self._fg_failure_time[index] = candle_start
+                        logging.debug(
+                            "[FG-SHADOW] %s failed on 09:15 bar: close %.2f "
+                            "below day open %.2f", index, close, day_open)
+                    else:
+                        self._fg_state[index] = "armed"
+                        logging.debug("[FG-SHADOW] %s armed: gap up %.2f%% at 09:15",
+                                      index, gap_pct)
 
             elif state == "armed":
-                # Capture the 09:30 mother-bar low.
-                if candle_start.time() == dtime(9, 30):
-                    self._fg_mc_low[index] = low
                 # Failure: close below day open.
                 if day_open is not None and close < day_open:
                     self._fg_state[index] = "failed"
@@ -5838,24 +5849,43 @@ class LivePaperTrader:
 
             elif state == "signaled":
                 # Enter at this bar's open (the bar after the signal candle).
+                # The stop is the signal-time morning high, not a high made on
+                # this entry bar.
                 entry_price = float(candle["open"])
+                stop = self._fg_stop[index]
+                if stop is None or entry_price >= stop:
+                    # Next bar gapped through/above the stop: no valid risk in
+                    # this direction. The backtest skips the trade entirely.
+                    self._fg_state[index] = "done"
+                    logging.debug(
+                        "[FG-SHADOW] %s entry skipped: open %.2f >= stop %s",
+                        index, entry_price, stop)
+                    return
                 self._fg_state[index] = "in_trade"
                 self._fg_entry_price[index] = entry_price
                 self._fg_entry_time[index] = candle_start
-                self._fg_log_trade(index, candle_start, entry_price, morning_high)
+                self._fg_log_trade(index, candle_start, entry_price, stop)
                 logging.info("[FG-SHADOW] %s ENTERED short at %.2f (next bar open "
                              "after signal), stop %.2f",
-                             index, entry_price, morning_high)
+                             index, entry_price, stop)
+                # The entry bar itself can trade through the stop; evaluate it
+                # on this same bar instead of waiting for the next candle.
+                if high >= stop:
+                    self._fg_state[index] = "done"
+                    self._fg_log_trade_exit(index, candle_start, stop, "STOP")
+                    logging.info("[FG-SHADOW] %s STOPPED on entry bar at %.2f "
+                                 "(morning high hit)", index, stop)
 
             elif state == "in_trade":
-                # SHORT stop: high >= stop. EOD: exit at session close.
+                # SHORT stop: high >= stop. EOD: exit at the close of the last
+                # regular 15m bar (15:15 start; a 15:30-start bar never forms).
                 stop = self._fg_stop[index]
                 if stop is not None and high >= stop:
                     self._fg_state[index] = "done"
                     self._fg_log_trade_exit(index, candle_start, stop, "STOP")
                     logging.info("[FG-SHADOW] %s STOPPED at %.2f (morning high "
                                  "hit)", index, stop)
-                elif candle_start.time() >= dtime(15, 30):
+                elif candle_start.time() >= dtime(15, 15):
                     self._fg_state[index] = "done"
                     self._fg_log_trade_exit(index, candle_start, close, "EOD")
                     logging.info("[FG-SHADOW] %s EOD exit at %.2f", index, close)
@@ -5865,6 +5895,33 @@ class LivePaperTrader:
 
         except Exception as exc:
             logging.debug("Failed-gap shadow step failed for %s: %s", index, exc)
+
+    def _fg_force_close_all(self, reason: str = "EOD") -> None:
+        """Force-close any still-open failed-gap shadow trade at session end.
+
+        The shadow state machine normally closes at the 15:15 bar, but if the
+        final bar never closes (no 15:30 tick) or the process stops early, the
+        open row would otherwise be orphaned and reset at the next day roll.
+        """
+        if not getattr(self.cfg, "failed_gap_shadow", False):
+            return
+        try:
+            ts = now_ist()
+            spots = getattr(self, "last_spot_price", None) or {}
+            for index in self.indices:
+                if self._fg_state.get(index) != "in_trade":
+                    continue
+                price = spots.get(index)
+                if price is None:
+                    price = self._fg_entry_price.get(index)
+                if price is None:
+                    continue
+                self._fg_log_trade_exit(index, ts, float(price), reason)
+                self._fg_state[index] = "done"
+                logging.info("[FG-SHADOW] %s %s exit at %.2f",
+                             index, reason, float(price))
+        except Exception as exc:
+            logging.debug("Failed-gap shadow force close failed: %s", exc)
 
     def _fg_log_signal(self, index: str, candle_start: datetime,
                        gap_pct: Optional[float], day_open: Optional[float],
@@ -5925,38 +5982,47 @@ class LivePaperTrader:
     def _fg_log_trade_exit(self, index: str, exit_time: datetime,
                            exit_price: float, exit_reason: str) -> None:
         """Close the open failed-gap shadow trade row (rewrite CSV once)."""
-        try:
-            if not os.path.exists(self._fg_trades_csv_path) or \
-                    os.path.getsize(self._fg_trades_csv_path) == 0:
-                return
-            df = pd.read_csv(self._fg_trades_csv_path)
-            if df.empty:
-                return
-            mask = (df["index"] == index) & df["exit_reason"].isna()
-            if not mask.any():
-                return
-            idx = df.index[mask][-1]
-            entry = df.loc[idx, "entry_spot"]
-            stop = df.loc[idx, "stop_spot"]
-            entry = float(entry) if pd.notna(entry) else None
-            stop = float(stop) if pd.notna(stop) else None
-            exit_price = float(exit_price)
-            # SHORT: move = entry - exit
-            move_pts = (entry - exit_price) if entry is not None else None
-            risk_pts = (stop - entry) if (stop is not None
-                                          and entry is not None) else None
-            r_multiple = (move_pts / risk_pts) if (move_pts is not None
-                                                   and risk_pts
-                                                   and risk_pts > 0) else None
-            df.at[idx, "exit_time"] = exit_time
-            df.at[idx, "exit_spot"] = exit_price
-            df.at[idx, "exit_reason"] = exit_reason
-            df.at[idx, "move_pts"] = move_pts
-            df.at[idx, "r_multiple"] = r_multiple
-            df.to_csv(self._fg_trades_csv_path, index=False, encoding="utf-8")
-        except Exception as exc:
-            logging.debug("Failed-gap shadow trade exit log failed for %s: %s",
-                          index, exc)
+        with self._csv_lock:
+            try:
+                if not os.path.exists(self._fg_trades_csv_path) or \
+                        os.path.getsize(self._fg_trades_csv_path) == 0:
+                    return
+                df = pd.read_csv(self._fg_trades_csv_path)
+                if df.empty:
+                    return
+                mask = (df["index"] == index) & df["exit_reason"].isna()
+                if not mask.any():
+                    return
+                idx = df.index[mask][-1]
+                entry = df.loc[idx, "entry_spot"]
+                stop = df.loc[idx, "stop_spot"]
+                entry = float(entry) if pd.notna(entry) else None
+                stop = float(stop) if pd.notna(stop) else None
+                exit_price = float(exit_price)
+                # SHORT: move = entry - exit
+                move_pts = (entry - exit_price) if entry is not None else None
+                risk_pts = (stop - entry) if (stop is not None
+                                              and entry is not None) else None
+                r_multiple = (move_pts / risk_pts) if (move_pts is not None
+                                                       and risk_pts
+                                                       and risk_pts > 0) else None
+                # An all-open ledger has blank exit columns, which pandas
+                # reads back as float64; assigning a datetime/string into a
+                # float column raises ValueError/TypeError. Coerce target
+                # columns to object so the first exit can be recorded.
+                for col in ("exit_time", "exit_spot", "exit_reason",
+                            "move_pts", "r_multiple"):
+                    if col in df.columns:
+                        df[col] = df[col].astype(object)
+                df.at[idx, "exit_time"] = exit_time
+                df.at[idx, "exit_spot"] = exit_price
+                df.at[idx, "exit_reason"] = exit_reason
+                df.at[idx, "move_pts"] = move_pts
+                df.at[idx, "r_multiple"] = r_multiple
+                df.to_csv(self._fg_trades_csv_path, index=False, encoding="utf-8")
+            except Exception as exc:
+                logging.debug("Failed-gap shadow trade exit log failed for %s: %s",
+                              index, exc)
 
     def _soft_daily_row(self) -> dict:
         """Soft observability summary columns for daily.csv."""
@@ -6311,6 +6377,10 @@ class LivePaperTrader:
                     self._close_shadow_hedges("day_roll", now_ist())
                 except Exception:
                     logging.debug("Day-roll shadow hedge close failed.")
+                try:
+                    self._fg_force_close_all("EOD")
+                except Exception:
+                    logging.debug("Day-roll failed-gap shadow close failed.")
                 self._day_session_end = now_ist()
                 self._write_daily_row(self.current_day)
                 self.current_day = today
@@ -6977,6 +7047,10 @@ class LivePaperTrader:
             self._close_shadow_hedges("shutdown", now_ist())
         except Exception:
             logging.debug("Shutdown shadow hedge close failed.")
+        try:
+            self._fg_force_close_all("EOD")
+        except Exception:
+            logging.debug("Shutdown failed-gap shadow close failed.")
         self._day_session_end = now_ist()
         self._write_daily_row(self.current_day)
         try:

@@ -208,7 +208,7 @@ def backtest_failed_gap(
             "gap_pct": round(gap_pct, 4),
             "day_open": round(do, 2),
             "mc_low": round(mc_low, 4),
-            "morning_high": round(float(morning_high[-1]), 4),
+            "morning_high": round(float(morning_high[signal_pos]), 4),
             "signal_time": day_df["bar_start"].iloc[signal_pos].strftime("%H:%M"),
             "entry_time": day_df["bar_start"].iloc[entry_pos].strftime("%H:%M"),
             "entry_spot": round(entry_price, 2),
