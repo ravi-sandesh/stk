@@ -1091,6 +1091,57 @@ def _fg_make_dummy(mod):
     return d
 
 
+def _fgd_make_dummy(mod, tmpdir=None, **cfg_overrides):
+    """Minimal in-memory trader for failed-gap-down long shadow tests."""
+    import tempfile
+    import threading
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    cfg_kwargs = dict(
+        failed_gap_down_shadow=True,
+        fg_gap_min_pct=0.10,
+        fg_last_signal_time=__import__("datetime").time(13, 0),
+    )
+    cfg_kwargs.update(cfg_overrides)
+    d = SimpleNamespace()
+    d.cfg = mod.StrategyConfig(**cfg_kwargs)
+    d.indices = ["NIFTY"]
+    for name in (
+        "_fgd_state", "_fgd_day_open", "_fgd_gap_pct", "_fgd_morning_low",
+        "_fgd_mc_high", "_fgd_failure_time", "_fgd_signal_time",
+        "_fgd_signal_close", "_fgd_stop", "_fgd_entry_price",
+        "_fgd_entry_time",
+    ):
+        setattr(d, name, {"NIFTY": None})
+    d._today_open = {"NIFTY": None}
+    d._day_open_gap = {"NIFTY": None}
+    d._prev_close = {"NIFTY": 25000.0}
+    d.last_spot_price = {"NIFTY": None}
+    d.whiplash_latest = {"NIFTY": {}}
+    d.arbitrage_latest = {"NIFTY": {}}
+    d.option_positioning = {"NIFTY": {}}
+    d.constituent_impact_snapshots = {"NIFTY": {}}
+    d._csv_lock = threading.Lock()
+    tmpdir = tmpdir or tempfile.mkdtemp(prefix="fgd_test_")
+    d._fgd_signals_csv_path = str(Path(tmpdir) / "fgd_signals.csv")
+    d._fgd_trades_csv_path = str(Path(tmpdir) / "fgd.csv")
+
+    def _append(path, row):
+        pd.DataFrame([row]).to_csv(
+            path, mode="a",
+            header=(not os.path.exists(path)
+                    or os.path.getsize(path) == 0),
+            index=False, encoding="utf-8")
+
+    d._append_csv_row = _append
+    d._fg_soft_fields = lambda index: {}
+    d._fgd_log_signal = lambda *a: mod.LivePaperTrader._fgd_log_signal(d, *a)
+    d._fgd_log_trade = lambda *a: mod.LivePaperTrader._fgd_log_trade(d, *a)
+    d._fgd_log_trade_exit = lambda *a: mod.LivePaperTrader._fgd_log_trade_exit(d, *a)
+    return d
+
+
 def _fg_bar(hh, mm, op, hi, lo, cl):
     return {"start": datetime(2026, 12, 29, hh, mm),
             "open": op, "high": hi, "low": lo, "close": cl}
@@ -2003,6 +2054,263 @@ def test_failed_gap_shadow_daily_report():
           res["losses"] == 1 and res["wins"] == 0, str(res))
 
 
+def _fgd_load_main(test_name):
+    import importlib.util, sys
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "live_kite_api_paper_trading.py")
+    spec = importlib.util.spec_from_file_location(test_name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[test_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _fgd_feed(d, mod, rows):
+    for hh, mm, op, hi, lo, cl in rows:
+        mod.LivePaperTrader._on_failed_gap_down_shadow_candle(
+            d, _fg_bar(hh, mm, op, hi, lo, cl), "NIFTY")
+
+
+def _fgd_setup_bars():
+    # prev close 25000 -> gap down -0.20% (day open 24950)
+    return [
+        (9, 15, 24950.0, 24970.0, 24930.0, 24950.0),  # armed
+        (9, 30, 24950.0, 24965.0, 24940.0, 24948.0),  # mc_high 24965
+        (9, 45, 24948.0, 24962.0, 24944.0, 24955.0),  # failure > day open
+        (10, 0, 24955.0, 24980.0, 24950.0, 24970.0),  # signal > mc_high
+    ]
+
+
+def test_failed_gap_down_shadow_full_long_trade():
+    """Gap-down fade LONG: arm, fail, signal, enter, stop out at -1R."""
+    mod = _fgd_load_main("fgd_test_full_long")
+    d = _fgd_make_dummy(mod)
+    _fgd_feed(d, mod, _fgd_setup_bars())
+    check("fgd: signaled on close above mc_high",
+          d._fgd_state["NIFTY"] == "signaled", str(d._fgd_state["NIFTY"]))
+    check("fgd: stop = morning low", d._fgd_stop["NIFTY"] == 24930.0,
+          str(d._fgd_stop["NIFTY"]))
+    check("fgd: mc_high captured", d._fgd_mc_high["NIFTY"] == 24965.0,
+          str(d._fgd_mc_high["NIFTY"]))
+
+    # 10:15 enters at next bar open; 10:30 low hits the 24930 stop.
+    _fgd_feed(d, mod, [
+        (10, 15, 24975.0, 24990.0, 24960.0, 24985.0),
+        (10, 30, 24980.0, 24985.0, 24925.0, 24940.0),
+    ])
+    check("fgd: done after stop hit", d._fgd_state["NIFTY"] == "done",
+          str(d._fgd_state["NIFTY"]))
+    check("fgd: entry = next bar open",
+          d._fgd_entry_price["NIFTY"] == 24975.0,
+          str(d._fgd_entry_price["NIFTY"]))
+
+    sig = pd.read_csv(d._fgd_signals_csv_path)
+    sig_row = sig.iloc[0]
+    check("fgd: signal strategy is failed_gap_long",
+          sig_row["strategy"] == "failed_gap_long", str(sig_row["strategy"]))
+    check("fgd: signal logs gap-down and mc_high/morning_low",
+          float(sig_row["gap_pct"]) < -0.15
+          and float(sig_row["mc_high"]) == 24965.0
+          and float(sig_row["morning_low"]) == 24930.0,
+          sig_row.to_dict())
+
+    trd = pd.read_csv(d._fgd_trades_csv_path)
+    row = trd.iloc[0]
+    check("fgd: stop trade logged with -1R",
+          len(trd) == 1 and row["strategy"] == "failed_gap_long"
+          and row["exit_reason"] == "STOP"
+          and abs(float(row["risk_pts"]) - 45.0) < 1e-9
+          and abs(float(row["move_pts"]) + 45.0) < 1e-9
+          and abs(float(row["r_multiple"]) + 1.0) < 1e-9,
+          row.to_dict())
+
+
+def test_failed_gap_down_shadow_eod_exit():
+    """Gap-down fade LONG holds to the 15:15 close when stop is not hit."""
+    mod = _fgd_load_main("fgd_test_eod")
+    d = _fgd_make_dummy(mod)
+    _fgd_feed(d, mod, _fgd_setup_bars())
+    _fgd_feed(d, mod, [
+        (10, 15, 24975.0, 24990.0, 24960.0, 24985.0),
+        (15, 15, 25000.0, 25020.0, 24990.0, 25010.0),
+    ])
+    check("fgd: done after EOD", d._fgd_state["NIFTY"] == "done",
+          str(d._fgd_state["NIFTY"]))
+    trd = pd.read_csv(d._fgd_trades_csv_path)
+    row = trd.iloc[0]
+    # entry 24975, stop 24930 (risk 45), exit 25010 -> move +35, R 0.777...
+    check("fgd: EOD long trade logged with positive R",
+          len(trd) == 1 and row["exit_reason"] == "EOD"
+          and abs(float(row["move_pts"]) - 35.0) < 1e-9
+          and abs(float(row["r_multiple"]) - 35.0 / 45.0) < 1e-9,
+          row.to_dict())
+
+
+def test_failed_gap_down_shadow_entry_bar_stop_uses_signal_stop():
+    """Stop can trigger on the entry bar; logging keeps signal-time morning low."""
+    mod = _fgd_load_main("fgd_test_entry_bar_stop")
+    d = _fgd_make_dummy(mod)
+    _fgd_feed(d, mod, _fgd_setup_bars())
+    _fgd_feed(d, mod, [
+        (10, 15, 24975.0, 24990.0, 24920.0, 24970.0),
+    ])
+    check("fgd: entry-bar stop -> done",
+          d._fgd_state["NIFTY"] == "done", str(d._fgd_state["NIFTY"]))
+    check("fgd: signal stop retained despite entry-bar low",
+          d._fgd_stop["NIFTY"] == 24930.0, str(d._fgd_stop["NIFTY"]))
+    trd = pd.read_csv(d._fgd_trades_csv_path)
+    row = trd.iloc[0]
+    check("fgd: entry-bar stop exits at signal stop, not entry-bar low",
+          row["exit_reason"] == "STOP"
+          and abs(float(row["stop_spot"]) - 24930.0) < 1e-9
+          and abs(float(row["exit_spot"]) - 24930.0) < 1e-9,
+          row.to_dict())
+
+
+def test_failed_gap_down_shadow_wrong_direction_or_threshold():
+    """Gap-up and sub-threshold gap-down days must not arm the LONG arm."""
+    mod = _fgd_load_main("fgd_test_threshold_direction")
+    d = _fgd_make_dummy(mod)
+    # Gap up +0.20% -> short arm's setup, not long.
+    _fgd_feed(d, mod, [(9, 15, 25050.0, 25060.0, 25040.0, 25050.0)])
+    check("fgd: gap-up does not arm long",
+          d._fgd_state["NIFTY"] is None, str(d._fgd_state["NIFTY"]))
+
+    d2 = _fgd_make_dummy(mod)
+    # Gap down only -0.05% -> below 0.10% threshold.
+    _fgd_feed(d2, mod, [(9, 15, 24987.5, 24995.0, 24980.0, 24985.0)])
+    check("fgd: gap below threshold does not arm long",
+          d2._fgd_state["NIFTY"] is None, str(d2._fgd_state["NIFTY"]))
+
+
+def test_failed_gap_down_shadow_0915_failure_and_cutoff():
+    """A 09:15 gap-down close above open fails immediately; 13:00 blocks signals."""
+    import tempfile
+    from datetime import time as dtime
+    mod = _fgd_load_main("fgd_test_0915_cutoff")
+    tmpdir = tempfile.mkdtemp(prefix="fgd_cutoff_")
+    d = _fgd_make_dummy(mod, tmpdir=tmpdir)
+    d.cfg = mod.StrategyConfig(
+        failed_gap_down_shadow=True, fg_gap_min_pct=0.10,
+        fg_last_signal_time=dtime(13, 0))
+    # 09:15 gap down -0.20% but closes above day open 24950 -> failed.
+    _fgd_feed(d, mod, [(9, 15, 24950.0, 24970.0, 24930.0, 24960.0)])
+    check("fgd: 09:15 close above open -> failed immediately",
+          d._fgd_state["NIFTY"] == "failed", str(d._fgd_state["NIFTY"]))
+    check("fgd: 09:15 failure_time recorded",
+          d._fgd_failure_time["NIFTY"] == datetime(2026, 12, 29, 9, 15),
+          str(d._fgd_failure_time["NIFTY"]))
+    # 09:30 mother bar high captured while already failed.
+    _fgd_feed(d, mod, [(9, 30, 24950.0, 24980.0, 24940.0, 24960.0)])
+    check("fgd: mother-bar high captured after 09:15 failure",
+          d._fgd_mc_high["NIFTY"] == 24980.0,
+          str(d._fgd_mc_high["NIFTY"]))
+    # 13:00 close above mc_high is blocked by cutoff.
+    _fgd_feed(d, mod, [(13, 0, 24970.0, 24995.0, 24965.0, 24990.0)])
+    check("fgd: cutoff blocks signal -> done",
+          d._fgd_state["NIFTY"] == "done", str(d._fgd_state["NIFTY"]))
+    sig_exists = (os.path.exists(d._fgd_signals_csv_path)
+                  and os.path.getsize(d._fgd_signals_csv_path) > 0)
+    check("fgd: no long signal logged after cutoff", not sig_exists,
+          f"file_exists={sig_exists}")
+
+
+def test_failed_gap_down_shadow_disabled_by_default():
+    """failed_gap_down_shadow is independent and off by default."""
+    mod = _fgd_load_main("fgd_test_disabled")
+    d = _fgd_make_dummy(mod, failed_gap_down_shadow=False,
+                        failed_gap_shadow=True)
+    _fgd_feed(d, mod, [(9, 15, 24950.0, 24970.0, 24930.0, 24950.0)])
+    check("fgd: disabled = no state change",
+          d._fgd_state["NIFTY"] is None, str(d._fgd_state["NIFTY"]))
+
+
+def test_failed_gap_down_backtest_long():
+    """Offline LONG backtest mirrors gap-down fade rule and stop = morning low."""
+    import importlib.util
+    from datetime import time as dtime
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "backtest_failed_gap.py")
+    spec = importlib.util.spec_from_file_location("fgd_bt_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fgd_bt_mod"] = mod
+    spec.loader.exec_module(mod)
+
+    bars = [
+        (datetime(2026, 12, 28, 15, 15), 100.0, 100.1, 99.9, 100.0),
+        (datetime(2026, 12, 29, 9, 15), 99.8, 100.0, 99.5, 99.7),
+        (datetime(2026, 12, 29, 9, 30), 99.7, 99.9, 99.4, 99.6),
+        (datetime(2026, 12, 29, 9, 45), 99.6, 99.85, 99.55, 99.82),
+        (datetime(2026, 12, 29, 10, 0), 99.82, 100.0, 99.75, 99.95),
+        (datetime(2026, 12, 29, 10, 15), 99.98, 100.2, 99.9, 100.1),
+        (datetime(2026, 12, 29, 15, 15), 100.1, 100.4, 100.0, 100.3),
+    ]
+    df = pd.DataFrame(bars, columns=["bar_start", "open", "high", "low", "close"])
+    res = mod.backtest_failed_gap(df, "NIFTY", gap_min_pct=0.10,
+                                  last_signal_time=dtime(13, 0),
+                                  direction="long")
+    check("fgd backtest: synthetic gap-down produces one long trade",
+          len(res) == 1, str(res))
+    if res:
+        row = res[0]
+        check("fgd backtest: direction and stop = morning low",
+              row["direction"] == "long"
+              and row["morning_low"] == row["stop_spot"] == 99.4
+              and row["exit_reason"] == "EOD"
+              and abs(row["r_multiple"] - 0.32 / 0.58) < 0.001,
+              str(row))
+    short = mod.backtest_failed_gap(df, "NIFTY", gap_min_pct=0.10,
+                                    last_signal_time=dtime(13, 0),
+                                    direction="short")
+    check("fgd backtest: gap-down day ignored by short backtest",
+          short == [], str(short))
+
+
+def test_failed_gap_down_shadow_daily_report():
+    """fg_shadow_daily aggregates the separate failed-gap-down long ledger."""
+    import importlib.util
+    from datetime import date
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "daily_report.py")
+    spec = importlib.util.spec_from_file_location("fgd_dr_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fgd_dr_mod"] = mod
+    spec.loader.exec_module(mod)
+
+    target = date(2026, 12, 29)
+    tmpdir = tempfile.mkdtemp(prefix="fgd_dr_")
+    sig_path = Path(tmpdir) / "fgd_signals.csv"
+    trd_path = Path(tmpdir) / "fgd.csv"
+    pd.DataFrame([{
+        "date": "2026-12-29", "index": "NIFTY",
+        "strategy": "failed_gap_long",
+        "signal_time": "2026-12-29 10:00:00", "gap_pct": -0.20,
+        "day_open": 24950.0, "mc_high": 24965.0, "morning_low": 24930.0,
+        "entry_spot": None, "stop_spot": 24930.0, "risk_pts": 40.0,
+        "exit_time": None, "exit_spot": None, "exit_reason": None,
+        "move_pts": None, "r_multiple": None, "mfe_pts": None,
+        "mae_pts": None,
+    }]).to_csv(sig_path, index=False)
+    pd.DataFrame([{
+        "date": "2026-12-29", "index": "NIFTY",
+        "strategy": "failed_gap_long",
+        "entry_time": "2026-12-29 10:15:00", "entry_spot": 24975.0,
+        "stop_spot": 24930.0, "risk_pts": 45.0,
+        "exit_time": "2026-12-29 15:15:00", "exit_spot": 25010.0,
+        "exit_reason": "EOD", "move_pts": 35.0,
+        "r_multiple": 35.0 / 45.0, "mfe_pts": 45.0, "mae_pts": 15.0,
+    }]).to_csv(trd_path, index=False)
+
+    res = mod.fg_shadow_daily(sig_path, trd_path, target)
+    check("fgd report: 1 signal, 1 entry, 1 EOD, +R",
+          res["signals"] == 1 and res["entries"] == 1
+          and res["eod_exits"] == 1 and res["stops"] == 0
+          and res["wins"] == 1 and res["losses"] == 0
+          and abs(res["net_r"] - 35.0 / 45.0) < 1e-9
+          and abs(res["net_pts"] - 35.0) < 1e-9,
+          str(res))
+
+
 def test_signal_quality_uses_gex_proxy():
     """Both live bots must derive gex_regime from option_positioning.gex_proxy_cr."""
     import importlib.util, sys
@@ -2417,6 +2725,7 @@ def test_main_bot_day_roll_resets_soft_shadow_state():
     d._notify = lambda *a, **k: None
     d._close_shadow_hedges = lambda *a, **k: None
     d._fg_force_close_all = lambda *a, **k: None
+    d._fgd_force_close_all = lambda *a, **k: None
     d._write_daily_row = lambda day: None
     # Stale state from the closing session.
     d.constituent_breadth_history = {i: "stale" for i in d.indices}
@@ -2435,6 +2744,11 @@ def test_main_bot_day_roll_resets_soft_shadow_state():
                  "_fg_mc_low", "_fg_failure_time", "_fg_signal_time",
                  "_fg_signal_close", "_fg_stop", "_fg_entry_price",
                  "_fg_entry_time"):
+        setattr(d, name, {i: "stale" for i in d.indices})
+    for name in ("_fgd_state", "_fgd_day_open", "_fgd_gap_pct",
+                 "_fgd_morning_low", "_fgd_mc_high", "_fgd_failure_time",
+                 "_fgd_signal_time", "_fgd_signal_close", "_fgd_stop",
+                 "_fgd_entry_price", "_fgd_entry_time"):
         setattr(d, name, {i: "stale" for i in d.indices})
     d.india_vix = 15.0
     d.vix_prev_close = 14.0
@@ -2465,6 +2779,20 @@ def test_main_bot_day_roll_resets_soft_shadow_state():
               d._last_option_positioning_fetch is None
               and d._last_flow_attempt_date is None,
               f"{d._last_option_positioning_fetch}/{d._last_flow_attempt_date}")
+        check("day roll fix: failed-gap-down shadow state reset",
+              all(d._fgd_state[i] is None
+                  and d._fgd_day_open[i] is None
+                  and d._fgd_gap_pct[i] is None
+                  and d._fgd_morning_low[i] is None
+                  and d._fgd_mc_high[i] is None
+                  and d._fgd_failure_time[i] is None
+                  and d._fgd_signal_time[i] is None
+                  and d._fgd_signal_close[i] is None
+                  and d._fgd_stop[i] is None
+                  and d._fgd_entry_price[i] is None
+                  and d._fgd_entry_time[i] is None
+                  for i in d.indices),
+              str(d._fgd_state))
     finally:
         mod.now_ist = old_now
 
@@ -2525,6 +2853,14 @@ def main():
     test_failed_gap_backtest_morning_high_export()
     test_failed_gap_shadow_disabled_by_default()
     test_failed_gap_shadow_daily_report()
+    test_failed_gap_down_shadow_full_long_trade()
+    test_failed_gap_down_shadow_eod_exit()
+    test_failed_gap_down_shadow_entry_bar_stop_uses_signal_stop()
+    test_failed_gap_down_shadow_wrong_direction_or_threshold()
+    test_failed_gap_down_shadow_0915_failure_and_cutoff()
+    test_failed_gap_down_shadow_disabled_by_default()
+    test_failed_gap_down_backtest_long()
+    test_failed_gap_down_shadow_daily_report()
     test_signal_quality_uses_gex_proxy()
     test_daily_report_soft_short_inversion_and_signed_impact()
     test_daily_report_hard_scoring_includes_aborted()

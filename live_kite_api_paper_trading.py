@@ -580,16 +580,26 @@ class StrategyConfig:
     soft_observability: bool = False
     option_positioning_strikes: int = 10
 
-    # Failed-gap -> mother-bar breakdown short shadow arm (expD only,
-    # paper-only, log-only, never gates expD entries/exits/risk). Separate
-    # virtual ledger. Rule: index gaps up >= fg_gap_min_pct, a 15m bar closes
-    # below the day open (failure), then the first 15m close below the 09:30
-    # mother-bar low triggers a short at the next bar open; stop is the highest
-    # high from 09:15 through the signal bar (morning high so far); hold to
-    # session close or stop. One short per index per day. No EMA50 gate, no
-    # soft-signal gate, no expiry-day block. Soft signals are logged only.
+    # Failed-gap -> mother-bar shadow arms (expD only, paper-only, log-only,
+    # never gate expD entries/exits/risk). Separate virtual ledgers.
+    #
+    # SHORT arm (--failed-gap-shadow): index gaps up >= fg_gap_min_pct, a 15m
+    # bar closes below the day open (failure), then the first 15m close below
+    # the 09:30 mother-bar low triggers a short at the next bar open; stop is
+    # the highest high from 09:15 through the signal bar (morning high so far);
+    # hold to session close or stop. One short per index per day.
+    #
+    # LONG arm (--failed-gap-down-shadow): index gaps down >= fg_gap_min_pct
+    # (absolute), a 15m bar closes above the day open (failure), then the first
+    # 15m close above the 09:30 mother-bar high triggers a long at the next bar
+    # open; stop is the lowest low from 09:15 through the signal bar (morning
+    # low so far); hold to session close or stop. One long per index per day.
+    #
+    # Both arms: no EMA50 gate, no soft-signal gate, no expiry-day block. Soft
+    # signals are logged only.
     failed_gap_shadow: bool = False
-    fg_gap_min_pct: float = 0.10          # minimum gap-up percent
+    failed_gap_down_shadow: bool = False
+    fg_gap_min_pct: float = 0.10          # minimum absolute gap percent
     fg_last_signal_time: dtime = dtime(13, 0)  # no new signals at/after (13:00 beats 14:00 in backtest: +5.15R vs +3.67R, 2024)
 
     # Handbook rule 9: stay out when India VIX is extremely low.
@@ -1490,6 +1500,22 @@ class LivePaperTrader:
         self._fg_entry_time: dict[str, Optional[datetime]] = {i: None for i in self.indices}
         self._fg_signals_csv_path = os.path.splitext(self.log_csv)[0] + "_fg_signals.csv"
         self._fg_trades_csv_path = os.path.splitext(self.log_csv)[0] + "_fg.csv"
+        # Failed-gap-down fade LONG shadow arm state (expD only, paper-only,
+        # log-only). Parallel to the short arm above, with its own virtual
+        # ledger so the two directions never mix.
+        self._fgd_state: dict[str, Optional[str]] = {i: None for i in self.indices}
+        self._fgd_day_open: dict[str, Optional[float]] = {i: None for i in self.indices}
+        self._fgd_gap_pct: dict[str, Optional[float]] = {i: None for i in self.indices}
+        self._fgd_morning_low: dict[str, Optional[float]] = {i: None for i in self.indices}
+        self._fgd_mc_high: dict[str, Optional[float]] = {i: None for i in self.indices}
+        self._fgd_failure_time: dict[str, Optional[datetime]] = {i: None for i in self.indices}
+        self._fgd_signal_time: dict[str, Optional[datetime]] = {i: None for i in self.indices}
+        self._fgd_signal_close: dict[str, Optional[float]] = {i: None for i in self.indices}
+        self._fgd_stop: dict[str, Optional[float]] = {i: None for i in self.indices}
+        self._fgd_entry_price: dict[str, Optional[float]] = {i: None for i in self.indices}
+        self._fgd_entry_time: dict[str, Optional[datetime]] = {i: None for i in self.indices}
+        self._fgd_signals_csv_path = os.path.splitext(self.log_csv)[0] + "_fgd_signals.csv"
+        self._fgd_trades_csv_path = os.path.splitext(self.log_csv)[0] + "_fgd.csv"
         self.day_realized_pnl = 0.0
         self.trading_halted_today = False
         self.halt_reason = ""
@@ -2630,11 +2656,12 @@ class LivePaperTrader:
                         self._today_open[index] = float(curr["open"])
                     except Exception:
                         pass
-            # Failed-gap -> mother-bar breakdown short shadow arm (expD only,
-            # paper-only, log-only). Runs on every closed candle from 09:15 so
-            # the gap-up arm, 09:30 mother bar and failure detection all work.
-            # Never touches expD entries/exits/risk; separate virtual ledger.
+            # Failed-gap shadow arms (expD only, paper-only, log-only). Run on
+            # every closed candle from 09:15 so the gap, 09:30 mother bar and
+            # failure detection all work. Never touch expD entries/exits/risk;
+            # each direction has its own virtual ledger.
             self._on_failed_gap_shadow_candle(candle, index)
+            self._on_failed_gap_down_shadow_candle(candle, index)
             if candle_start.time() == dtime(9, 15):
                 self._dbg("%s skip %s: 09:15 opening bar (backtest skips bar 1)",
                           index, candle_start.strftime("%H:%M"))
@@ -6025,6 +6052,287 @@ class LivePaperTrader:
                 logging.debug("Failed-gap shadow trade exit log failed for %s: %s",
                               index, exc)
 
+    # ------------------------------------------ failed-gap-down fade long arm
+    def _on_failed_gap_down_shadow_candle(self, candle: dict, index: str) -> None:
+        """Paper-only failed-gap-down -> mother-bar breakout LONG shadow arm.
+
+        Runs on every closed 15m candle from 09:15. State machine per index:
+          idle   -> armed   (gap down >= fg_gap_min_pct at the 09:15 bar)
+          armed  -> failed  (a 15m close above the day open)
+          failed -> signaled (first 15m close above the 09:30 mother-bar high;
+                              signal logged, entry pending at next bar open)
+          signaled -> in_trade (enter at this bar's open; stop = morning low)
+          in_trade -> done (stop hit: low <= stop; or EOD close at 15:15)
+          done -> (no more signals today)
+
+        Log-only: writes to a separate virtual signal/trade ledger under
+        `_fgd_*`, never touches expD positions, entries, exits, risk or P&L.
+        No EMA50 gate, no soft-signal gate, no expiry-day block.
+        """
+        if not getattr(self.cfg, "failed_gap_down_shadow", False):
+            return
+        try:
+            candle_start = candle["start"]
+            if candle_start.time() < dtime(9, 15):
+                return
+
+            high = float(candle["high"])
+            low = float(candle["low"])
+            close = float(candle["close"])
+
+            # Morning low so far (lowest low from 09:15 through this bar).
+            ml = self._fgd_morning_low[index]
+            if ml is None or low < ml:
+                self._fgd_morning_low[index] = low
+            morning_low = self._fgd_morning_low[index]
+
+            # Day open and gap % from the main bot's gap tracking (set when the
+            # first bar of the day closes); fall back to computing from prev
+            # close if not yet available. On the 09:15 bar, day_open is the
+            # bar's own open.
+            day_open = self._fgd_day_open[index]
+            gap_pct = self._fgd_gap_pct[index]
+            if day_open is None:
+                day_open = self._today_open.get(index)
+                if day_open is None and candle_start.time() == dtime(9, 15):
+                    day_open = float(candle["open"])
+                g = self._day_open_gap.get(index)
+                gap_pct = g[1] if g else None
+                prev_close = self._prev_close.get(index)
+                if gap_pct is None and prev_close not in (None, 0) \
+                        and float(candle["open"]) > 0:
+                    gap_pct = (float(candle["open"]) / prev_close - 1.0) * 100.0
+                self._fgd_day_open[index] = day_open
+                self._fgd_gap_pct[index] = gap_pct
+
+            state = self._fgd_state[index]
+            cutoff = self.cfg.fg_last_signal_time
+
+            # Capture the 09:30 mother-bar high whether still armed or already
+            # failed on the 09:15 bar (the bar before the mother bar).
+            if state in ("armed", "failed") and candle_start.time() == dtime(9, 30):
+                self._fgd_mc_high[index] = high
+
+            if state in (None, "idle"):
+                # Arm on gap-down at the 09:15 bar. If that same bar also
+                # closes above the day open, failure is already established;
+                # the 09:30 mother bar is still captured above on the next bar.
+                if (candle_start.time() == dtime(9, 15)
+                        and gap_pct is not None
+                        and gap_pct <= -self.cfg.fg_gap_min_pct):
+                    if day_open is not None and close > day_open:
+                        self._fgd_state[index] = "failed"
+                        self._fgd_failure_time[index] = candle_start
+                        logging.debug(
+                            "[FGD-SHADOW] %s failed on 09:15 bar: close %.2f "
+                            "above day open %.2f", index, close, day_open)
+                    else:
+                        self._fgd_state[index] = "armed"
+                        logging.debug(
+                            "[FGD-SHADOW] %s armed: gap down %.2f%% at 09:15",
+                            index, gap_pct)
+
+            elif state == "armed":
+                # Failure: close above day open.
+                if day_open is not None and close > day_open:
+                    self._fgd_state[index] = "failed"
+                    self._fgd_failure_time[index] = candle_start
+                    logging.debug("[FGD-SHADOW] %s failed: close %.2f above day "
+                                  "open %.2f at %s", index, close, day_open,
+                                  candle_start.strftime("%H:%M"))
+
+            elif state == "failed":
+                mc_high = self._fgd_mc_high[index]
+                if mc_high is not None and close > mc_high:
+                    # First close above mother-bar high -> signal.
+                    if candle_start.time() >= cutoff:
+                        logging.debug(
+                            "[FGD-SHADOW] %s signal at %s blocked by cutoff %s",
+                            index, candle_start.strftime("%H:%M"),
+                            cutoff.strftime("%H:%M"))
+                        self._fgd_state[index] = "done"
+                        return
+                    self._fgd_state[index] = "signaled"
+                    self._fgd_signal_time[index] = candle_start
+                    self._fgd_signal_close[index] = close
+                    self._fgd_stop[index] = morning_low
+                    self._fgd_log_signal(index, candle_start, gap_pct, day_open,
+                                         mc_high, morning_low, close)
+                    logging.info("[FGD-SHADOW] %s SIGNAL: close %.2f above mc_high "
+                                 "%.2f, entry next bar open, stop %.2f "
+                                 "(morning low)", index, close, mc_high,
+                                 morning_low)
+
+            elif state == "signaled":
+                # Enter at this bar's open (the bar after the signal candle).
+                # The stop is the signal-time morning low, not a low made on
+                # this entry bar.
+                entry_price = float(candle["open"])
+                stop = self._fgd_stop[index]
+                if stop is None or entry_price <= stop:
+                    # Next bar gapped through/below the stop: no valid risk in
+                    # this direction. The backtest skips the trade entirely.
+                    self._fgd_state[index] = "done"
+                    logging.debug(
+                        "[FGD-SHADOW] %s entry skipped: open %.2f <= stop %s",
+                        index, entry_price, stop)
+                    return
+                self._fgd_state[index] = "in_trade"
+                self._fgd_entry_price[index] = entry_price
+                self._fgd_entry_time[index] = candle_start
+                self._fgd_log_trade(index, candle_start, entry_price, stop)
+                logging.info("[FGD-SHADOW] %s ENTERED long at %.2f (next bar open "
+                             "after signal), stop %.2f",
+                             index, entry_price, stop)
+                # The entry bar itself can trade through the stop; evaluate it
+                # on this same bar instead of waiting for the next candle.
+                if low <= stop:
+                    self._fgd_state[index] = "done"
+                    self._fgd_log_trade_exit(index, candle_start, stop, "STOP")
+                    logging.info("[FGD-SHADOW] %s STOPPED on entry bar at %.2f "
+                                 "(morning low hit)", index, stop)
+
+            elif state == "in_trade":
+                # LONG stop: low <= stop. EOD: exit at the close of the last
+                # regular 15m bar (15:15 start; a 15:30-start bar never forms).
+                stop = self._fgd_stop[index]
+                if stop is not None and low <= stop:
+                    self._fgd_state[index] = "done"
+                    self._fgd_log_trade_exit(index, candle_start, stop, "STOP")
+                    logging.info("[FGD-SHADOW] %s STOPPED at %.2f (morning low "
+                                 "hit)", index, stop)
+                elif candle_start.time() >= dtime(15, 15):
+                    self._fgd_state[index] = "done"
+                    self._fgd_log_trade_exit(index, candle_start, close, "EOD")
+                    logging.info("[FGD-SHADOW] %s EOD exit at %.2f", index, close)
+
+            elif state == "done":
+                pass  # no more signals today
+
+        except Exception as exc:
+            logging.debug("Failed-gap-down shadow step failed for %s: %s",
+                          index, exc)
+
+    def _fgd_force_close_all(self, reason: str = "EOD") -> None:
+        """Force-close any still-open failed-gap-down long shadow trade."""
+        if not getattr(self.cfg, "failed_gap_down_shadow", False):
+            return
+        try:
+            ts = now_ist()
+            spots = getattr(self, "last_spot_price", None) or {}
+            for index in self.indices:
+                if self._fgd_state.get(index) != "in_trade":
+                    continue
+                price = spots.get(index)
+                if price is None:
+                    price = self._fgd_entry_price.get(index)
+                if price is None:
+                    continue
+                self._fgd_log_trade_exit(index, ts, float(price), reason)
+                self._fgd_state[index] = "done"
+                logging.info("[FGD-SHADOW] %s %s exit at %.2f",
+                             index, reason, float(price))
+        except Exception as exc:
+            logging.debug("Failed-gap-down shadow force close failed: %s", exc)
+
+    def _fgd_log_signal(self, index: str, candle_start: datetime,
+                        gap_pct: Optional[float], day_open: Optional[float],
+                        mc_high: Optional[float], morning_low: Optional[float],
+                        signal_close: float) -> None:
+        """Append a failed-gap-down long shadow signal row."""
+        soft = self._fg_soft_fields(index)
+        row = {
+            "date": candle_start.date().isoformat(),
+            "index": index,
+            "strategy": "failed_gap_long",
+            "signal_time": candle_start,
+            "gap_pct": gap_pct,
+            "day_open": day_open,
+            "mc_high": mc_high,
+            "mc_low": None,
+            "failure_time": self._fgd_failure_time.get(index),
+            "morning_high": None,
+            "morning_low": morning_low,
+            "entry_spot": None,
+            "stop_spot": morning_low,
+            "risk_pts": (signal_close - morning_low)
+                        if morning_low is not None else None,
+            "exit_time": None,
+            "exit_spot": None,
+            "exit_reason": None,
+            "move_pts": None,
+            "r_multiple": None,
+            "mfe_pts": None,
+            "mae_pts": None,
+        }
+        row.update(soft)
+        with self._csv_lock:
+            self._append_csv_row(self._fgd_signals_csv_path, row)
+
+    def _fgd_log_trade(self, index: str, entry_time: datetime,
+                       entry_price: float, stop: float) -> None:
+        """Append a failed-gap-down long shadow trade entry row."""
+        row = {
+            "date": entry_time.date().isoformat(),
+            "index": index,
+            "strategy": "failed_gap_long",
+            "entry_time": entry_time,
+            "entry_spot": entry_price,
+            "stop_spot": stop,
+            "risk_pts": (entry_price - stop)
+                        if stop is not None and entry_price is not None else None,
+            "exit_time": None,
+            "exit_spot": None,
+            "exit_reason": None,
+            "move_pts": None,
+            "r_multiple": None,
+            "mfe_pts": None,
+            "mae_pts": None,
+        }
+        with self._csv_lock:
+            self._append_csv_row(self._fgd_trades_csv_path, row)
+
+    def _fgd_log_trade_exit(self, index: str, exit_time: datetime,
+                            exit_price: float, exit_reason: str) -> None:
+        """Close the open failed-gap-down long shadow trade row."""
+        with self._csv_lock:
+            try:
+                if not os.path.exists(self._fgd_trades_csv_path) or \
+                        os.path.getsize(self._fgd_trades_csv_path) == 0:
+                    return
+                df = pd.read_csv(self._fgd_trades_csv_path)
+                if df.empty:
+                    return
+                mask = (df["index"] == index) & df["exit_reason"].isna()
+                if not mask.any():
+                    return
+                idx = df.index[mask][-1]
+                entry = df.loc[idx, "entry_spot"]
+                stop = df.loc[idx, "stop_spot"]
+                entry = float(entry) if pd.notna(entry) else None
+                stop = float(stop) if pd.notna(stop) else None
+                exit_price = float(exit_price)
+                # LONG: move = exit - entry; risk = entry - stop
+                move_pts = (exit_price - entry) if entry is not None else None
+                risk_pts = (entry - stop) if (stop is not None
+                                              and entry is not None) else None
+                r_multiple = (move_pts / risk_pts) if (move_pts is not None
+                                                       and risk_pts
+                                                       and risk_pts > 0) else None
+                for col in ("exit_time", "exit_spot", "exit_reason",
+                            "move_pts", "r_multiple"):
+                    if col in df.columns:
+                        df[col] = df[col].astype(object)
+                df.at[idx, "exit_time"] = exit_time
+                df.at[idx, "exit_spot"] = exit_price
+                df.at[idx, "exit_reason"] = exit_reason
+                df.at[idx, "move_pts"] = move_pts
+                df.at[idx, "r_multiple"] = r_multiple
+                df.to_csv(self._fgd_trades_csv_path, index=False, encoding="utf-8")
+            except Exception as exc:
+                logging.debug("Failed-gap-down shadow trade exit log failed for %s: %s",
+                              index, exc)
+
     def _soft_daily_row(self) -> dict:
         """Soft observability summary columns for daily.csv."""
         row: dict = {}
@@ -6382,6 +6690,10 @@ class LivePaperTrader:
                     self._fg_force_close_all("EOD")
                 except Exception:
                     logging.debug("Day-roll failed-gap shadow close failed.")
+                try:
+                    self._fgd_force_close_all("EOD")
+                except Exception:
+                    logging.debug("Day-roll failed-gap-down shadow close failed.")
                 self._day_session_end = now_ist()
                 self._write_daily_row(self.current_day)
                 self.current_day = today
@@ -6426,6 +6738,17 @@ class LivePaperTrader:
                     self._fg_stop[_i] = None
                     self._fg_entry_price[_i] = None
                     self._fg_entry_time[_i] = None
+                    self._fgd_state[_i] = None
+                    self._fgd_day_open[_i] = None
+                    self._fgd_gap_pct[_i] = None
+                    self._fgd_morning_low[_i] = None
+                    self._fgd_mc_high[_i] = None
+                    self._fgd_failure_time[_i] = None
+                    self._fgd_signal_time[_i] = None
+                    self._fgd_signal_close[_i] = None
+                    self._fgd_stop[_i] = None
+                    self._fgd_entry_price[_i] = None
+                    self._fgd_entry_time[_i] = None
                 # Soft observability: reset per-session breadth history / alerts.
                 self.constituent_breadth_history = {
                     i: deque(maxlen=max(SOFT_BREADTH_WINDOWS))
@@ -7069,6 +7392,10 @@ class LivePaperTrader:
             self._fg_force_close_all("EOD")
         except Exception:
             logging.debug("Shutdown failed-gap shadow close failed.")
+        try:
+            self._fgd_force_close_all("EOD")
+        except Exception:
+            logging.debug("Shutdown failed-gap-down shadow close failed.")
         self._day_session_end = now_ist()
         self._write_daily_row(self.current_day)
         try:
@@ -7553,16 +7880,23 @@ def main() -> int:
                              "shadow hedge cost/benefit/P&L tracking "
                              "(log-only, fail-open; default: KITE_SOFT_OBSERVABILITY)")
     parser.add_argument("--failed-gap-shadow", action="store_true",
-                        help="expD shadow arm: paper-only failed-gap -> "
+                        help="expD shadow arm: paper-only failed-gap-up -> "
                         "mother-bar breakdown short. Log-only, separate virtual "
                         "ledger, never touches expD entries/exits/risk "
                         "(default: KITE_FAILED_GAP_SHADOW or off)")
+    parser.add_argument("--failed-gap-down-shadow", action="store_true",
+                        help="expD shadow arm: paper-only failed-gap-down -> "
+                        "mother-bar breakout long. Log-only, separate virtual "
+                        "ledger, never touches expD entries/exits/risk "
+                        "(default: KITE_FAILED_GAP_DOWN_SHADOW or off)")
     parser.add_argument("--fg-gap-min-pct", type=float, default=None,
-                        help="failed-gap shadow: minimum gap-up percent "
-                        "(default: KITE_FG_GAP_MIN_PCT or 0.10)")
+                        help="failed-gap shadow (both directions): minimum "
+                        "absolute gap percent (default: "
+                        "KITE_FG_GAP_MIN_PCT or 0.10)")
     parser.add_argument("--fg-last-signal", type=str, default=None,
-                        help="failed-gap shadow: no new signals at/after this "
-                        "HH:MM IST (default: KITE_FG_LAST_SIGNAL or 13:00)")
+                        help="failed-gap shadow (both directions): no new signals "
+                        "at/after this HH:MM IST (default: "
+                        "KITE_FG_LAST_SIGNAL or 13:00)")
     parser.add_argument("--max-daily-loss-pct", type=float, default=None,
                         help="rule 1: stop new entries after this %% of day-start capital "
                              "is lost (default: KITE_DAILY_LOSS_PCT or 3.5)")
@@ -7742,6 +8076,8 @@ def main() -> int:
                               or _env_flag("KITE_SOFT_OBSERVABILITY"))
     failed_gap_shadow = bool(args.failed_gap_shadow
                              or _env_flag("KITE_FAILED_GAP_SHADOW"))
+    failed_gap_down_shadow = bool(args.failed_gap_down_shadow
+                                  or _env_flag("KITE_FAILED_GAP_DOWN_SHADOW"))
     fg_gap_min_pct = (args.fg_gap_min_pct if args.fg_gap_min_pct is not None
                       else _env_float("KITE_FG_GAP_MIN_PCT", 0.10))
     fg_last_signal_time = None
@@ -7939,6 +8275,7 @@ def main() -> int:
                          constituent_impact_interval_seconds=constituent_impact_interval,
                          soft_observability=soft_observability,
                          failed_gap_shadow=failed_gap_shadow,
+                         failed_gap_down_shadow=failed_gap_down_shadow,
                          fg_gap_min_pct=fg_gap_min_pct,
                          fg_last_signal_time=fg_last_signal_time,
                          daily_loss_limit=not args.no_daily_loss_limit,

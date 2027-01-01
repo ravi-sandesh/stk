@@ -2049,6 +2049,39 @@ def build_report(target_date: date) -> str:
     line("  positive net expectancy after realistic costs.")
     line("")
 
+    # ---- 3F. Failed-gap-down fade long shadow arm ----
+    line("-" * 72)
+    line("3F. FAILED-GAP-DOWN FADE LONG SHADOW ARM (expD, paper-only, log-only)")
+    line("-" * 72)
+    line("  Rule: gap down >= 0.10% at 09:15 -> 15m close above day open (failure) ->")
+    line("  first 15m close above 09:30 mother-bar high -> long at next bar open,")
+    line("  stop = morning low so far, hold to EOD close. Separate virtual ledger,")
+    line("  never touches expD entries/exits/risk. Soft signals logged only.")
+    fgd_sig = BASE / "live_paper_trade_log_expD_fgd_signals.csv"
+    fgd_trd = BASE / "live_paper_trade_log_expD_fgd.csv"
+    fgd = fg_shadow_daily(fgd_sig, fgd_trd, target_date)
+    if fgd["signals"] == 0 and fgd["entries"] == 0:
+        line("  No failed-gap-down long shadow signals or trades today.")
+    else:
+        line(f"  Signals: {fgd['signals']}  |  Entries: {fgd['entries']}  |  "
+             f"Stops: {fgd['stops']}  |  EOD exits: {fgd['eod_exits']}")
+        if fgd["net_r"] is not None:
+            line(f"  Net R: {fgd['net_r']:+.2f}R  |  "
+                 f"Net pts: {fgd['net_pts']:+.2f}  |  "
+                 f"Wins: {fgd['wins']}  Losses: {fgd['losses']}")
+        for idx in sorted(fgd["by_index"]):
+            bi = fgd["by_index"][idx]
+            line(f"  {idx}: signals={bi['signals']} entries={bi['entries']} "
+                 f"stops={bi['stops']} eod={bi['eod_exits']} "
+                 f"net_r={bi['net_r']:+.2f}R" if bi["net_r"] is not None else
+                 f"  {idx}: signals={bi['signals']} entries={bi['entries']} "
+                 f"stops={bi['stops']} eod={bi['eod_exits']} net_r=n/a")
+    line("")
+    line("  Caveat: underlying spot proxy only; no option premiums, slippage or")
+    line("  costs. Not a basis to change live gates until 20-30 live days with")
+    line("  positive net expectancy after realistic costs.")
+    line("")
+
     # ---- Insights ----
     line("-" * 72)
     line("4. INSIGHTS")

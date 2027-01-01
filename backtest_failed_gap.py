@@ -1,17 +1,27 @@
 #!/usr/bin/env python3
 """
-Offline backtest: Failed-gap -> Mother-bar breakdown SHORT (paper-only).
+Offline backtest: Failed-gap -> Mother-bar SHORT and gap-down fade LONG
+(paper-only).
 
-Per-gap-day loop (gap-up days are a small subset of all trading days, so this
-is fast). Same rule as the live shadow arm:
+Per-gap-day loop (gap days are a small subset of all trading days, so this is
+fast). Same rules as the live shadow arms:
 
-  - Index gaps up >= fg_gap_min_pct at 09:15 vs previous session close.
+  SHORT (direction="short", default):
+  - Index gaps up >= gap_min_pct at 09:15 vs previous session close.
   - Watch for failure: a 15m close below the day open.
   - After failure: first 15m close below the 09:30 mother-bar low -> signal.
   - Enter at the NEXT bar's open. Stop = highest high from 09:15 through the
     signal bar (morning high so far). Exit at stop hit or EOD close.
-  - One short per index per day. No new signals at/after fg_last_signal_time.
-  - No EMA50 gate, no soft-signal gate, no expiry-day block.
+
+  LONG (direction="long"):
+  - Index gaps down >= gap_min_pct (absolute) at 09:15 vs previous close.
+  - Watch for failure: a 15m close above the day open.
+  - After failure: first 15m close above the 09:30 mother-bar high -> signal.
+  - Enter at the NEXT bar's open. Stop = lowest low from 09:15 through the
+    signal bar (morning low so far). Exit at stop hit or EOD close.
+
+  Both: one trade per index per day. No new signals at/after
+  fg_last_signal_time. No EMA50 gate, no soft-signal gate, no expiry-day block.
 
 Underlying spot proxy only: no option premiums, slippage, or costs.
 Results are in index points and R multiples.
@@ -84,11 +94,16 @@ def backtest_failed_gap(
     gap_min_pct: float = 0.10,
     last_signal_time: dtime = dtime(13, 0),
     stop_buffer_pct: float = 0.0,
+    direction: str = "short",
 ) -> list[dict]:
     """
-    Backtest the failed-gap -> mother-bar breakdown short rule.
-    Loops over gap-up days only (fast). Returns one dict per completed trade.
+    Backtest the failed-gap -> mother-bar rule for SHORT (gap-up breakdown)
+    or LONG (gap-down fade). Loops over eligible gap days only. Returns one
+    dict per completed trade.
     """
+    if direction not in ("short", "long"):
+        raise ValueError(f"direction must be 'short' or 'long', got {direction!r}")
+    is_long = direction == "long"
     results = []
 
     # Day-level info: prev close, day open.
@@ -111,8 +126,11 @@ def backtest_failed_gap(
         do = float(day_open.loc[day])
         gap_pct = (do / prev_close - 1.0) * 100.0
 
-        # Only gap-up days.
-        if gap_pct < gap_min_pct:
+        # Only gap-up days for SHORT; only gap-down days for LONG.
+        if is_long:
+            if gap_pct > -gap_min_pct:
+                continue
+        elif gap_pct < gap_min_pct:
             continue
 
         # 09:30 mother bar.
@@ -120,7 +138,9 @@ def backtest_failed_gap(
         if not mc_mask.any():
             continue
         mc_pos = int(day_df.index[mc_mask][0])
+        mc_high = float(day_df.loc[mc_pos, "high"])
         mc_low = float(day_df.loc[mc_pos, "low"])
+        mc_level = mc_high if is_long else mc_low
 
         times = day_df["bar_start"].dt.time
         opens = day_df["open"].to_numpy(dtype=float)
@@ -129,32 +149,37 @@ def backtest_failed_gap(
         closes = day_df["close"].to_numpy(dtype=float)
         n = len(day_df)
 
-        # Morning high so far.
+        # Morning extreme so far.
         morning_high = np.maximum.accumulate(highs)
+        morning_low = np.minimum.accumulate(lows)
 
-        # Failure: first bar where close < day_open.
+        # Failure: first bar closing back through the day open.
         failure_pos = None
         for pos in range(n):
-            if closes[pos] < do:
+            if (closes[pos] > do) if is_long else (closes[pos] < do):
                 failure_pos = pos
                 break
         if failure_pos is None:
             continue  # no failure
 
-        # Signal: first bar after failure where close < mc_low, before cutoff.
+        # Signal: first bar after failure closing beyond the mother-bar level,
+        # before cutoff.
         signal_pos = None
         for pos in range(failure_pos + 1, n):
             if times.iloc[pos] >= last_signal_time:
                 break
-            if closes[pos] < mc_low:
+            if (closes[pos] > mc_level) if is_long else (closes[pos] < mc_level):
                 signal_pos = pos
                 break
         if signal_pos is None:
             continue  # no signal
 
-        signal_close = closes[signal_pos]
-        stop = morning_high[signal_pos] + (morning_high[signal_pos] *
-                                            stop_buffer_pct / 100.0)
+        if is_long:
+            stop = morning_low[signal_pos] * (
+                1.0 - stop_buffer_pct / 100.0)
+        else:
+            stop = morning_high[signal_pos] * (
+                1.0 + stop_buffer_pct / 100.0)
 
         # Entry: next bar open.
         entry_pos = signal_pos + 1
@@ -169,7 +194,7 @@ def backtest_failed_gap(
         exit_pos = entry_pos
 
         for pos in range(entry_pos, n):
-            if highs[pos] >= stop:
+            if (lows[pos] <= stop) if is_long else (highs[pos] >= stop):
                 exit_price = stop
                 exit_time = day_df["bar_start"].iloc[pos]
                 exit_reason = "STOP"
@@ -188,9 +213,14 @@ def backtest_failed_gap(
             exit_reason = "EOD"
             exit_pos = n - 1
 
-        # SHORT: risk = stop - entry (positive), move = entry - exit.
-        risk = stop - entry_price
-        move = entry_price - exit_price
+        if is_long:
+            # LONG: risk = entry - stop (positive), move = exit - entry.
+            risk = entry_price - stop
+            move = exit_price - entry_price
+        else:
+            # SHORT: risk = stop - entry (positive), move = entry - exit.
+            risk = stop - entry_price
+            move = entry_price - exit_price
         if risk <= 0:
             continue
         r_multiple = move / risk
@@ -199,16 +229,25 @@ def backtest_failed_gap(
         mfe = 0.0
         mae = 0.0
         for pos2 in range(entry_pos, exit_pos + 1):
-            mfe = max(mfe, entry_price - lows[pos2])
-            mae = max(mae, highs[pos2] - entry_price)
+            if is_long:
+                mfe = max(mfe, highs[pos2] - entry_price)
+                mae = max(mae, entry_price - lows[pos2])
+            else:
+                mfe = max(mfe, entry_price - lows[pos2])
+                mae = max(mae, highs[pos2] - entry_price)
 
         results.append({
             "date": day.isoformat(),
             "index": index,
+            "direction": direction,
             "gap_pct": round(gap_pct, 4),
             "day_open": round(do, 2),
-            "mc_low": round(mc_low, 4),
-            "morning_high": round(float(morning_high[signal_pos]), 4),
+            "mc_high": round(mc_high, 4) if is_long else None,
+            "mc_low": round(mc_low, 4) if not is_long else None,
+            "morning_high": round(float(morning_high[signal_pos]), 4)
+                            if not is_long else None,
+            "morning_low": round(float(morning_low[signal_pos]), 4)
+                           if is_long else None,
             "signal_time": day_df["bar_start"].iloc[signal_pos].strftime("%H:%M"),
             "entry_time": day_df["bar_start"].iloc[entry_pos].strftime("%H:%M"),
             "entry_spot": round(entry_price, 2),
@@ -269,15 +308,20 @@ def _max_drawdown(rs: list[float]) -> float:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Offline backtest: failed-gap -> mother-bar breakdown SHORT")
+        description="Offline backtest: failed-gap -> mother-bar SHORT or "
+                    "failed-gap-down fade LONG (paper-only)")
     ap.add_argument("--index", choices=["NIFTY", "BANKNIFTY"], default="NIFTY")
+    ap.add_argument("--direction", choices=["short", "long"], default="short")
     ap.add_argument("--start", type=str, default=None)
     ap.add_argument("--end", type=str, default=None)
     ap.add_argument("--gap-min", type=float, default=None)
     ap.add_argument("--cutoff", type=str, default=None)
     ap.add_argument("--buffer", type=float, default=0.0,
-                    help="stop buffer as % of morning high added to stop")
+                    help="stop buffer as %% of morning extreme added/subtracted")
     args = ap.parse_args()
+    direction = args.direction
+    label = "FAILED-GAP SHORT" if direction == "short" else \
+        "FAILED-GAP-DOWN FADE LONG"
 
     start = date.fromisoformat(args.start) if args.start else None
     end = date.fromisoformat(args.end) if args.end else None
@@ -285,7 +329,7 @@ def main() -> int:
     if args.gap_min is not None:
         df = load_15m(args.index, start, end)
         print(f"\n{'='*70}")
-        print(f"FAILED-GAP SHORT BACKTEST: {args.index}")
+        print(f"{label} BACKTEST: {args.index}")
         lt = dtime(13, 0)
         if args.cutoff:
             hh, mm = args.cutoff.split(":")
@@ -298,36 +342,41 @@ def main() -> int:
         res = backtest_failed_gap(df, args.index,
                                   gap_min_pct=args.gap_min,
                                   last_signal_time=lt,
-                                  stop_buffer_pct=args.buffer)
+                                  stop_buffer_pct=args.buffer,
+                                  direction=direction)
         summarize(res, "single run")
         if res:
-            out = Path(f"backtest_failed_gap_{args.index}_"
+            suffix = f"_{direction}" if direction != "short" else ""
+            out = Path(f"backtest_failed_gap_{args.index}{suffix}_"
                        f"{args.gap_min}_{lt.strftime('%H%M')}.csv")
             pd.DataFrame(res).to_csv(out, index=False)
             print(f"\n  Detailed trade log written to {out}")
     else:
         df = load_15m(args.index, start, end)
         print(f"\n{'='*70}")
-        print(f"FAILED-GAP SHORT PARAMETER SWEEP: {args.index}")
+        print(f"{label} PARAMETER SWEEP: {args.index}")
         print(f"  Data: {df['bar_start'].min()} to {df['bar_start'].max()}  "
               f"({df['bar_start'].dt.date.nunique()} trading days)")
         print(f"{'='*70}")
 
         print("\n--- BASELINE (gap>=0.10%, cutoff 13:00) ---")
         res = backtest_failed_gap(df, args.index,
-                                  gap_min_pct=0.10, last_signal_time=dtime(13, 0))
+                                  gap_min_pct=0.10, last_signal_time=dtime(13, 0),
+                                  direction=direction)
         summarize(res, "baseline")
 
         print("\n--- GAP THRESHOLD SWEEP ---")
         for g in [0.05, 0.10, 0.15, 0.20]:
             res = backtest_failed_gap(df, args.index,
-                                      gap_min_pct=g, last_signal_time=dtime(13, 0))
+                                      gap_min_pct=g, last_signal_time=dtime(13, 0),
+                                      direction=direction)
             summarize(res, f">= {g:.2f}%")
 
         print("\n--- ENTRY CUTOFF SWEEP ---")
         for lt in [dtime(13, 0), dtime(14, 0)]:
             res = backtest_failed_gap(df, args.index,
-                                      gap_min_pct=0.10, last_signal_time=lt)
+                                      gap_min_pct=0.10, last_signal_time=lt,
+                                      direction=direction)
             summarize(res, f"cutoff {lt.strftime('%H:%M')}")
 
         print("\n--- STOP BUFFER SWEEP ---")
@@ -335,7 +384,8 @@ def main() -> int:
             res = backtest_failed_gap(df, args.index,
                                       gap_min_pct=0.10,
                                       last_signal_time=dtime(13, 0),
-                                      stop_buffer_pct=buf)
+                                      stop_buffer_pct=buf,
+                                      direction=direction)
             summarize(res, f"buffer {buf}%")
 
     return 0
