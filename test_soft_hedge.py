@@ -1060,11 +1060,13 @@ def _bind_fg_option_helpers(d, mod):
     cls = mod.LivePaperTrader
     for name in (
         "_fg_option_blank_fields", "_fg_option_ltp",
-        "_fg_option_open_plan", "_fg_option_quote",
-        "_fg_option_plan_for_bar",
+        "_fg_option_open_plan", "_fg_option_complete_plan",
+        "_fg_option_quote", "_fg_option_plan_for_bar",
         "_fg_option_exit_fields", "_fg_option_premium_stop_hit",
         "_fg_option_slot_get", "_fg_option_slot_set",
         "_fg_prefetch_shadow_quotes",
+        "_fg_quote_pool_get",
+        "_fg_option_from_ledger_row", "_fg_history_eod_close",
         "_fg_log_shadow_entry", "_fg_log_shadow_exit",
     ):
         setattr(d, name, types.MethodType(getattr(cls, name), d))
@@ -2460,7 +2462,11 @@ def test_failed_gap_shadow_option_short_premium_costs_slippage():
     _fg_option_step(d, mod, "fg", 9, 45, 25040, 25050, 25030, 25035)
     pre_calls, handler_calls = _fg_option_step(
         d, mod, "fg", 10, 0, 25040, 25050, 25030, 25038, 100.0)
-    check("fg option: signal plan prefetched once",
+    # At prefetch time the state is "failed" and the failure condition is met
+    # (close below mc_low), so a provisional plan IS prefetched with the
+    # signal-bar quote. The handler then sets state="signaled" and re-prices
+    # at the entry bar.
+    check("fg option: signal bar prefetches provisional plan (state=failed)",
           pre_calls == 1 and handler_calls == 0,
           f"prefetch={pre_calls} handler={handler_calls}")
     opt = d._fg_option["NIFTY"]
@@ -2474,12 +2480,23 @@ def test_failed_gap_shadow_option_short_premium_costs_slippage():
           and abs(opt["option_stop_premium"] - 80.4) < 1e-9,
           str(opt))
 
-    # Entry bar (10:15) and an in-trade bar (10:30), then EOD at 15:15.
+    # Entry bar (10:15): prefetch fetches the entry-bar quote (130.0) and the
+    # handler re-prices the plan at the entry bar (never uses the stale
+    # signal-bar quote of 100.0). Lots shrink from 11 to 9 because the higher
+    # premium increases per-lot risk.
     pre_calls, handler_calls = _fg_option_step(
         d, mod, "fg", 10, 15, 25040, 25060, 25030, 25035, 130.0)
-    check("fg option: entry bar uses only prefetched quote",
+    check("fg option: entry bar prefetches entry quote",
           pre_calls == 1 and handler_calls == 0,
           f"prefetch={pre_calls} handler={handler_calls}")
+    opt = d._fg_option["NIFTY"]
+    check("fg option: entry bar re-priced to entry-bar quote",
+          opt is not None and opt["option_status"] == "ok"
+          and abs(opt["entry_quote"] - 130.0) < 1e-9
+          and abs(opt["entry_premium"] - 130.5) < 1e-9
+          and opt["lots"] == 9
+          and abs(opt["option_stop_premium"] - 104.4) < 1e-9,
+          str(opt))
     pre_calls, handler_calls = _fg_option_step(
         d, mod, "fg", 10, 30, 25040, 25050, 25030, 25040, 120.0)
     check("fg option: in-trade premium check bounded to prefetch",
@@ -2493,16 +2510,16 @@ def test_failed_gap_shadow_option_short_premium_costs_slippage():
 
     trd = pd.read_csv(d._fg_trades_csv_path)
     row = trd.iloc[0]
-    exp_gross = (124.5 - 100.5) * 11 * 25
+    exp_gross = (124.5 - 130.5) * 9 * 25
     exp_fees = sum(mod.zerodha_friction_components(
-        11, 25, 100.5, 124.5).values())
-    exp_slip = 0.5 * 2 * 11 * 25
+        9, 25, 130.5, 124.5).values())
+    exp_slip = 0.5 * 2 * 9 * 25
     check("fg option: EOD option gross/fees/slip/net computed",
           row["option_status"] == "ok"
           and row["exit_reason"] == "EOD"
           and row["option_exit_status"] == "ok"
           and row["option_exit_reason"] == "EOD"
-          and abs(float(row["entry_quote"]) - 100.0) < 1e-9
+          and abs(float(row["entry_quote"]) - 130.0) < 1e-9
           and abs(float(row["entry_slip"]) - 0.5) < 1e-9
           and abs(float(row["exit_quote"]) - 125.0) < 1e-9
           and abs(float(row["exit_premium"]) - 124.5) < 1e-9
@@ -2545,9 +2562,11 @@ def test_failed_gap_down_option_premium_stop_and_ledger():
 
     trd = pd.read_csv(d._fgd_trades_csv_path)
     row = trd.iloc[0]
-    exp_gross = (79.5 - 100.5) * 11 * 25
+    # Entry bar re-priced to quote=120.0 -> entry_premium=120.5, lots=9,
+    # stop=96.4. Exit quote 80.0 <= 96.4 -> PREMIUM_STOP.
+    exp_gross = (79.5 - 120.5) * 9 * 25
     exp_fees = sum(mod.zerodha_friction_components(
-        11, 25, 100.5, 79.5).values())
+        9, 25, 120.5, 79.5).values())
     check("fgd option: PREMIUM_STOP row has option P&L and costs",
           row["strategy"] == "failed_gap_long"
           and row["exit_reason"] == "PREMIUM_STOP"
@@ -2623,28 +2642,48 @@ def test_failed_gap_shadow_option_fail_open_missing_quote_and_size_cap():
 
 
 def test_failed_gap_shadow_option_premium_stop_on_entry_bar():
-    """Option premium stop can trigger on the entry bar after spot stop misses."""
+    """Entry-bar premium stop uses re-priced entry premium (bug 1 fix).
+
+    With re-pricing, the entry-bar stop is based on the entry-bar premium, not
+    the stale signal-bar premium. So an entry-bar quote that would have
+    triggered a signal-based premium stop no longer does; the trade stays in
+    trade and the premium stop can trigger on a later bar.
+    """
     mod = _fgd_load_main("fg_opt_entry_stop_test")
     d = _fg_option_dummy(mod, arm="fg")
     _fg_option_step(d, mod, "fg", 9, 15, 25050, 25060, 25040, 25050, 100.0)
     _fg_option_step(d, mod, "fg", 9, 30, 25050, 25070, 25040, 25060)
     _fg_option_step(d, mod, "fg", 9, 45, 25040, 25050, 25030, 25035)
     _fg_option_step(d, mod, "fg", 10, 0, 25040, 25050, 25030, 25038, 100.0)
-    # Entry bar high 25060 < spot stop 25070, but option LTP 75 <= 80.4 stop.
+    signal_opt = d._fg_option["NIFTY"]
+    signal_stop = float(signal_opt["option_stop_premium"])
+    # Entry bar: spot high 25060 < spot stop 25070 (spot stop NOT hit).
+    # Option quote 75.0 would have triggered the signal stop (80.4) but the
+    # re-priced stop is lower (75.5 * 0.8 = 60.4), so no premature exit.
     pre_calls, handler_calls = _fg_option_step(
         d, mod, "fg", 10, 15, 25040, 25060, 25030, 25035, 75.0)
     check("fg option: entry-bar premium stop bounded to prefetch",
           pre_calls == 1 and handler_calls == 0,
           f"prefetch={pre_calls} handler={handler_calls}")
-    row = pd.read_csv(d._fg_trades_csv_path).iloc[0]
-    check("fg option: entry-bar premium stop exits PREMIUM_STOP",
+    entry_opt = d._fg_option["NIFTY"]
+    check("fg option: entry bar re-prices stop below signal stop",
+          entry_opt is not None and entry_opt["option_status"] == "ok"
+          and float(entry_opt["option_stop_premium"]) < signal_stop,
+          f"signal_stop={signal_stop} entry_stop={entry_opt.get('option_stop_premium')}")
+    check("fg option: no premature entry-bar premium stop",
+          d._fg_state["NIFTY"] == "in_trade",
+          str(d._fg_state["NIFTY"]))
+
+    # Next bar: option quote drops below re-priced stop -> PREMIUM_STOP.
+    reprice_stop = float(entry_opt["option_stop_premium"])
+    pre_calls, handler_calls = _fg_option_step(
+        d, mod, "fg", 10, 30, 25040, 25050, 25030, 25035, reprice_stop - 10.0)
+    trd = pd.read_csv(d._fg_trades_csv_path)
+    check("fg option: later-bar premium stop exits PREMIUM_STOP",
           d._fg_state["NIFTY"] == "done"
-          and row["exit_reason"] == "PREMIUM_STOP"
-          and row["option_exit_reason"] == "PREMIUM_STOP"
-          and abs(float(row["exit_quote"]) - 75.0) < 1e-9
-          and abs(float(row["exit_premium"]) - 74.5) < 1e-9
-          and abs(float(row["exit_spot"]) - 25035.0) < 1e-9,
-          row.to_dict())
+          and trd["exit_reason"].iloc[0] == "PREMIUM_STOP"
+          and trd["option_exit_reason"].iloc[0] == "PREMIUM_STOP",
+          f"state={d._fg_state['NIFTY']} row={trd.iloc[0].to_dict()}")
 
 
 def test_failed_gap_shadow_daily_report_option_stats():
@@ -2732,6 +2771,227 @@ def test_failed_gap_shadow_daily_report_option_stats():
           and bank["premium_stops"] == 1
           and nifty["premium_stops"] == 0,
           f"NIFTY={nifty} BANK={bank}")
+
+
+def test_failed_gap_shadow_option_entry_repriced_at_next_bar():
+    """Bug 1 regression: entry premium uses next-bar quote, not signal-bar quote.
+
+    The signal bar creates a provisional plan with the signal-bar quote. At the
+    entry bar (next bar open), the plan must be re-priced with the entry bar's
+    fresh quote. A stale signal-bar quote must never be used as entry premium
+    or stop basis.
+    """
+    mod = _fgd_load_main("fg_opt_reprice_test")
+    d = _fg_option_dummy(mod, arm="fg")
+
+    # Signal bar (10:00): quote 100.0 -> provisional plan entry_quote=100.0.
+    _fg_option_step(d, mod, "fg", 9, 15, 25050, 25060, 25040, 25050, 100.0)
+    _fg_option_step(d, mod, "fg", 9, 30, 25050, 25070, 25040, 25060)
+    _fg_option_step(d, mod, "fg", 9, 45, 25040, 25050, 25030, 25035)
+    _fg_option_step(d, mod, "fg", 10, 0, 25040, 25050, 25030, 25038, 100.0)
+    signal_opt = d._fg_option["NIFTY"]
+    check("bug1: signal plan uses signal-bar quote",
+          signal_opt is not None
+          and abs(signal_opt["entry_quote"] - 100.0) < 1e-9
+          and abs(signal_opt["entry_premium"] - 100.5) < 1e-9,
+          str(signal_opt))
+
+    # Entry bar (10:15): quote 150.0 -> re-priced to entry_quote=150.0, never
+    # the stale 100.0 signal-bar quote.
+    _fg_option_step(d, mod, "fg", 10, 15, 25040, 25060, 25030, 25035, 150.0)
+    entry_opt = d._fg_option["NIFTY"]
+    check("bug1: entry bar re-priced to entry-bar quote (not stale signal quote)",
+          entry_opt is not None and entry_opt["option_status"] == "ok"
+          and abs(entry_opt["entry_quote"] - 150.0) < 1e-9
+          and abs(entry_opt["entry_premium"] - 150.5) < 1e-9
+          and abs(entry_opt["option_stop_premium"] - 120.4) < 1e-9,
+          str(entry_opt))
+
+    trd = pd.read_csv(d._fg_trades_csv_path)
+    row = trd.iloc[0]
+    check("bug1: ledger records entry-bar quote, not signal-bar quote",
+          abs(float(row["entry_quote"]) - 150.0) < 1e-9
+          and abs(float(row["entry_premium"]) - 150.5) < 1e-9
+          and row["option_status"] == "ok",
+          row.to_dict())
+
+
+def test_failed_gap_shadow_option_premium_stop_not_masked_by_eod():
+    """Bug 2 regression: PREMIUM_STOP takes precedence over EOD at 15:15.
+
+    On the final 15:15 bar, if the option premium breaches the stop but the
+    spot stop is not hit, the exit reason must be PREMIUM_STOP (not EOD). Spot
+    STOP still outranks PREMIUM_STOP when both hit the same bar.
+    """
+    mod = _fgd_load_main("fg_opt_premium_not_eod_test")
+    d = _fg_option_dummy(mod, arm="fg")
+
+    # 09:15 gap up, 09:30 mother bar, 09:45 failure, 10:00 signal.
+    _fg_option_step(d, mod, "fg", 9, 15, 25050, 25060, 25040, 25050, 100.0)
+    _fg_option_step(d, mod, "fg", 9, 30, 25050, 25070, 25040, 25060)
+    _fg_option_step(d, mod, "fg", 9, 45, 25040, 25050, 25030, 25035)
+    _fg_option_step(d, mod, "fg", 10, 0, 25040, 25050, 25030, 25038, 100.0)
+    # Entry bar: high 25060 < spot stop 25070 (spot stop NOT hit). Option quote
+    # 100.0 > stop premium 80.4 (no premium stop yet).
+    _fg_option_step(d, mod, "fg", 10, 15, 25040, 25060, 25030, 25035, 100.0)
+    check("bug2: in_trade after entry (spot stop not hit)",
+          d._fg_state["NIFTY"] == "in_trade",
+          str(d._fg_state["NIFTY"]))
+
+    # 15:15 bar: spot high 25065 < stop 25070 (spot stop NOT hit), but option
+    # LTP 60.0 <= stop premium (re-priced entry stop). With the bug, EOD masks
+    # the premium stop; with the fix, PREMIUM_STOP wins.
+    entry_opt = d._fg_option["NIFTY"]
+    prem_stop = float(entry_opt["option_stop_premium"])
+    _fg_option_step(d, mod, "fg", 15, 15, 25040, 25065, 25030, 25030,
+                    prem_stop - 10.0)
+    trd = pd.read_csv(d._fg_trades_csv_path)
+    row = trd.iloc[0]
+    check("bug2: 15:15 premium breach exits PREMIUM_STOP, not EOD",
+          d._fg_state["NIFTY"] == "done"
+          and row["exit_reason"] == "PREMIUM_STOP"
+          and row["option_exit_reason"] == "PREMIUM_STOP",
+          f"state={d._fg_state['NIFTY']} row={row.to_dict()}")
+
+
+def test_failed_gap_shadow_quote_pool_fail_open_and_no_leak():
+    """Bug 3 regression: _fg_option_ltp uses a reusable single-worker pool,
+    never spawns raw threads, and fails open (None) when a quote is in flight.
+    """
+    import threading
+    mod = _fgd_load_main("fg_opt_pool_test")
+    d = _fg_option_dummy(mod, arm="fg")
+    symbol = "NIFTY26DEC25000PE"
+    d.quotes[symbol] = 100.0
+
+    # First call: fetch succeeds via the pool.
+    q1 = mod.LivePaperTrader._fg_option_ltp(d, symbol, "NIFTY")
+    check("bug3: first quote returned via pool", q1 == 100.0, str(q1))
+    from concurrent.futures import ThreadPoolExecutor
+    check("bug3: pool is a single-worker ThreadPoolExecutor",
+          isinstance(getattr(d, "_fg_quote_pool", None), ThreadPoolExecutor)
+          and getattr(d, "_fg_quote_pool", None)._max_workers == 1,
+          str(getattr(d, "_fg_quote_pool", None)))
+
+    # Slow fetch: exceeds fg_quote_wait_seconds (1s) -> must fail open (None)
+    # rather than block, and must not spawn a raw fg-quote- daemon thread.
+    raw_threads_before = [t for t in threading.enumerate()
+                          if t.name.startswith("fg-quote-")]
+    orig_fetch = d._fetch_ltp
+
+    def _slow_fetch(symbol, exchange="NFO", attempts=None):
+        import time as _time
+        _time.sleep(2.0)
+        return d.quotes.get(symbol)
+
+    d._fetch_ltp = _slow_fetch
+    q2 = mod.LivePaperTrader._fg_option_ltp(d, symbol, "NIFTY")
+    check("bug3: slow fetch fails open (None) instead of blocking",
+          q2 is None, str(q2))
+    d._fetch_ltp = orig_fetch
+    raw_threads_after = [t for t in threading.enumerate()
+                         if t.name.startswith("fg-quote-")]
+    check("bug3: no raw fg-quote- daemon threads leaked",
+          len(raw_threads_after) == len(raw_threads_before),
+          f"before={len(raw_threads_before)} after={len(raw_threads_after)}")
+
+
+def test_failed_gap_daily_report_per_index_without_r_multiple():
+    """Bug 4 regression: per-index option/exit stats must not vanish when
+    r_multiple is missing or all-NaN. Only net_r/net_pts/wins/losses are
+    gated on r_multiple; exit reasons and option stats are computed for every
+    trade row."""
+    import importlib.util
+    from datetime import date
+    from pathlib import Path
+    import pandas as pd
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "daily_report.py")
+    spec = importlib.util.spec_from_file_location("fg_opt_dr_normod", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fg_opt_dr_normod"] = mod
+    spec.loader.exec_module(mod)
+
+    target = date(2026, 12, 30)
+    tmpdir = tempfile.mkdtemp(prefix="fg_opt_norm_")
+    sig_path = Path(tmpdir) / "fg_signals.csv"
+    trd_path = Path(tmpdir) / "fg.csv"
+    # Note: NO r_multiple column (simulating an old ledger or open-row export).
+    pd.DataFrame([{
+        "date": "2026-12-30", "index": "NIFTY",
+        "strategy": "failed_gap_short",
+        "signal_time": "2026-12-30 10:00:00",
+    }]).to_csv(sig_path, index=False)
+    pd.DataFrame([{
+        "date": "2026-12-30", "index": "NIFTY",
+        "strategy": "failed_gap_short",
+        "entry_time": "2026-12-30 10:15:00", "entry_spot": 25040.0,
+        "stop_spot": 25070.0, "risk_pts": 30.0,
+        "exit_time": "2026-12-30 15:15:00", "exit_spot": 25030.0,
+        "exit_reason": "EOD",
+        "move_pts": 10.0,
+        "option_status": "ok", "entry_premium": 100.5,
+        "option_sl_pct": 0.2, "option_stop_premium": 80.4,
+        "lots": 10, "lot_size": 25,
+        "option_exit_status": "ok", "option_exit_reason": "EOD",
+        "gross_pnl": 1200.0, "fees": 200.0, "slippage_cost": 50.0,
+        "net_pnl": 1000.0,
+    }]).to_csv(trd_path, index=False)
+
+    res = mod.fg_shadow_daily(sig_path, trd_path, target)
+    nifty = res["by_index"]["NIFTY"]
+    check("bug4: per-index option_entries populated without r_multiple",
+          nifty["option_entries"] == 1, f"NIFTY={nifty}")
+    check("bug4: per-index option_net_pnl populated without r_multiple",
+          abs(nifty["option_net_pnl"] - 1000.0) < 1e-9, f"NIFTY={nifty}")
+    check("bug4: per-index eod_exits populated without r_multiple",
+          nifty["eod_exits"] == 1, f"NIFTY={nifty}")
+    check("bug4: per-index net_r stays None when r_multiple absent",
+          nifty["net_r"] is None, f"NIFTY={nifty}")
+
+
+def test_failed_gap_shadow_restart_reconciliation():
+    """Bug 5 regression: open shadow rows from a previous session are adopted
+    (same day) or closed at the last history close (stale row), never left as
+    orphans. The main expD ledger/capital is untouched."""
+    mod = _fgd_load_main("fg_opt_recon_test")
+    d = _fg_option_dummy(mod, arm="fg")
+
+    # Write a trades CSV with one open SHORT row from yesterday (no exit).
+    pd.DataFrame([{
+        "date": "2026-12-29", "index": "NIFTY",
+        "strategy": "failed_gap_short",
+        "entry_time": "2026-12-29 10:15:00",
+        "entry_spot": 25040.0, "stop_spot": 25070.0, "risk_pts": 30.0,
+        "exit_time": None, "exit_spot": None, "exit_reason": None,
+        "move_pts": None, "r_multiple": None,
+        "option_status": "ok", "entry_premium": 100.5,
+        "option_stop_premium": 80.4, "lots": 10, "lot_size": 25,
+    }]).to_csv(d._fg_trades_csv_path, index=False)
+
+    # Set "today" to a different day so the row is stale (not adopted).
+    from datetime import datetime, date
+    d.current_day = date(2026, 12, 30)
+
+    # Provide history so _fg_history_eod_close can find yesterday's close.
+    # Bars are dicts (matching what _fg_history_eod_close reads via .get()).
+    import types
+    d.candles = {"NIFTY": types.SimpleNamespace(
+        candles=[{"start": datetime(2026, 12, 29, 15, 15), "close": 25025.0}],
+        current=None)}
+
+    closed = mod.LivePaperTrader._reconcile_failed_gap_ledgers(d)
+    check("bug5: stale open row reconciled (closed)", closed >= 1,
+          f"closed={closed}")
+
+    # Verify the CSV row now has an exit reason and exit price.
+    df = pd.read_csv(d._fg_trades_csv_path)
+    row = df.iloc[0]
+    check("bug5: reconciled row has exit_reason=EOD and exit_spot",
+          row["exit_reason"] == "EOD"
+          and abs(float(row["exit_spot"]) - 25025.0) < 1e-9,
+          row.to_dict())
 
 
 def test_signal_quality_uses_gex_proxy():
@@ -3303,6 +3563,16 @@ def main():
     test_failed_gap_shadow_option_premium_stop_on_entry_bar()
     test_failed_gap_shadow_option_fail_open_missing_quote_and_size_cap()
     test_failed_gap_shadow_daily_report_option_stats()
+    # Bug 1 regression: entry premium re-priced at next bar open
+    test_failed_gap_shadow_option_entry_repriced_at_next_bar()
+    # Bug 2 regression: PREMIUM_STOP not masked by EOD at 15:15
+    test_failed_gap_shadow_option_premium_stop_not_masked_by_eod()
+    # Bug 3 regression: quote pool fail-open and no thread leak
+    test_failed_gap_shadow_quote_pool_fail_open_and_no_leak()
+    # Bug 4 regression: per-index option stats without r_multiple
+    test_failed_gap_daily_report_per_index_without_r_multiple()
+    # Bug 5 regression: restart reconciliation of open shadow rows
+    test_failed_gap_shadow_restart_reconciliation()
     test_signal_quality_uses_gex_proxy()
     test_daily_report_soft_short_inversion_and_signed_impact()
     test_daily_report_hard_scoring_includes_aborted()

@@ -272,28 +272,31 @@ def fg_shadow_daily(signals_csv: Path, trades_csv: Path,
                     .fillna(0.0).sum())
                 result["wins"] = int((valid > 0).sum())
                 result["losses"] = int((valid < 0).sum())
-                for idx in t["index"].unique():
-                    sub = t[t["index"] == idx]
-                    bi = result["by_index"].setdefault(
-                        str(idx), _blank_bucket())
-                    sub_valid = sub["r_multiple"].dropna()
-                    if len(sub_valid) > 0:
-                        bi["net_r"] = float(sub_valid.sum())
-                        bi["net_pts"] = float(
-                            pd.to_numeric(sub.get("move_pts", 0),
-                                          errors="coerce").fillna(0.0).sum())
-                        bi["wins"] = int((sub_valid > 0).sum())
-                        bi["losses"] = int((sub_valid < 0).sum())
-                    if "exit_reason" in sub.columns:
-                        sub_ex = sub.dropna(subset=["exit_reason"])
-                        sub_ex = sub_ex[sub_ex["exit_reason"].astype(
-                            str) != ""]
-                        sub_reason = sub_ex["exit_reason"].astype(str)
-                        bi["stops"] = int((sub_reason == "STOP").sum())
-                        bi["eod_exits"] = int((sub_reason == "EOD").sum())
-                        bi["premium_stops"] = int(
-                            (sub_reason == "PREMIUM_STOP").sum())
-                    _apply_option_stats(bi, sub)
+        # Per-index exit-reason and option stats must not depend on r_multiple
+        # being present or valid: old ledgers and open (unfilled) rows still
+        # carry exit_reason / option_status / net_pnl. Gate only net_r on the
+        # per-index r_multiple validity.
+        for idx in t["index"].unique():
+            sub = t[t["index"] == idx]
+            bi = result["by_index"].setdefault(str(idx), _blank_bucket())
+            if "exit_reason" in sub.columns:
+                sub_ex = sub.dropna(subset=["exit_reason"])
+                sub_ex = sub_ex[sub_ex["exit_reason"].astype(str) != ""]
+                sub_reason = sub_ex["exit_reason"].astype(str)
+                bi["stops"] = int((sub_reason == "STOP").sum())
+                bi["eod_exits"] = int((sub_reason == "EOD").sum())
+                bi["premium_stops"] = int(
+                    (sub_reason == "PREMIUM_STOP").sum())
+            _apply_option_stats(bi, sub)
+            if "r_multiple" in sub.columns:
+                sub_valid = sub["r_multiple"].dropna()
+                if len(sub_valid) > 0:
+                    bi["net_r"] = float(sub_valid.sum())
+                    bi["net_pts"] = float(
+                        pd.to_numeric(sub.get("move_pts", 0),
+                                      errors="coerce").fillna(0.0).sum())
+                    bi["wins"] = int((sub_valid > 0).sum())
+                    bi["losses"] = int((sub_valid < 0).sum())
 
     return result
 

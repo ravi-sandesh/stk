@@ -135,7 +135,7 @@ from soft_observability import (classify_gex_regime,
                                 open_shadow_hedge,
                                 rebalance_window)
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, fields as dataclass_fields
 from datetime import date, datetime, time as dtime, timedelta
 from typing import Optional, Tuple
@@ -1530,6 +1530,18 @@ class LivePaperTrader:
             i: {} for i in self.indices}
         self._fg_prefetch_bar: dict[str, Optional[datetime]] = {
             i: None for i in self.indices}
+        # Shadow option quotes share one reusable worker per process instead
+        # of spawning a new daemon thread per REST call. At most one request
+        # is in flight; a timed-out caller fails open and later calls wait for
+        # the worker to finish rather than overlapping Kite REST calls.
+        self._fg_quote_pool: Optional[ThreadPoolExecutor] = None
+        self._fg_quote_pool_lock = threading.Lock()
+        self._fg_quote_inflight = None
+        # Shadow state machines run on a dedicated daemon worker so their
+        # network prefetch never blocks the WebSocket ticker thread.
+        self._fg_shadow_queue: "queue.Queue[Optional[tuple[dict, str]]]" = queue.Queue()
+        self._fg_shadow_thread: Optional[threading.Thread] = None
+        self._fg_shadow_thread_lock = threading.Lock()
         self._fgd_signals_csv_path = os.path.splitext(self.log_csv)[0] + "_fgd_signals.csv"
         self._fgd_trades_csv_path = os.path.splitext(self.log_csv)[0] + "_fgd.csv"
         self.day_realized_pnl = 0.0
@@ -1665,6 +1677,13 @@ class LivePaperTrader:
             # A previous process may have died with a position open. Resume it
             # (or book it, if it is stale) before accepting any new signal.
             self._restore_open_positions()
+            # Failed-gap shadow ledgers are independent of the main ledger,
+            # but open rows need the same restart treatment: adopt today's
+            # open shadow trade or close stale rows from earlier sessions.
+            try:
+                self._reconcile_failed_gap_ledgers()
+            except Exception:
+                logging.exception("[FG-SHADOW] Startup ledger reconciliation failed.")
         except (KiteAuthError, KiteConnectError):
             raise
         except Exception as exc:
@@ -2592,12 +2611,6 @@ class LivePaperTrader:
                 raise
             logging.exception("[RECON] %s bar reconcile crashed; trading the "
                               "live bar.", index)
-        # Failed-gap shadow option quotes are network work: prefetch them
-        # outside self.lock (bounded, fail-open) before the main candle logic.
-        try:
-            self._fg_prefetch_shadow_quotes(candle, index)
-        except Exception:
-            logging.debug("[FG-SHADOW] %s option prefetch failed.", index)
         decision = None
         with self.lock:
             df = compute_indicators(self.candles[index].closed_dataframe())
@@ -2681,9 +2694,10 @@ class LivePaperTrader:
             # Failed-gap shadow arms (expD only, paper-only, log-only). Run on
             # every closed candle from 09:15 so the gap, 09:30 mother bar and
             # failure detection all work. Never touch expD entries/exits/risk;
-            # each direction has its own virtual ledger.
-            self._on_failed_gap_shadow_candle(candle, index)
-            self._on_failed_gap_down_shadow_candle(candle, index)
+            # each direction has its own virtual ledger. The state machine and
+            # its REST quote prefetch run on a background worker so option
+            # latency cannot stall the WebSocket ticker thread.
+            self._enqueue_failed_gap_shadow(candle, index)
             if candle_start.time() == dtime(9, 15):
                 self._dbg("%s skip %s: 09:15 opening bar (backtest skips bar 1)",
                           index, candle_start.strftime("%H:%M"))
@@ -5792,6 +5806,132 @@ class LivePaperTrader:
         return out
 
     # ---- failed-gap shadow option simulation (paper-only, log-only) ----
+    def _enqueue_failed_gap_shadow(self, candle: dict, index: str) -> None:
+        """Hand a closed candle to the background shadow worker.
+
+        The shadow arms are log-only, so their REST prefetch and state machine
+        must never run on the WebSocket ticker thread (where a slow quote could
+        delay expD's own stop checks). The candle is snapshotted because the
+        caller's dict can still be mutated by the candle builder.
+        """
+        if not (getattr(self.cfg, "failed_gap_shadow", False)
+                or getattr(self.cfg, "failed_gap_down_shadow", False)):
+            return
+        try:
+            q = getattr(self, "_fg_shadow_queue", None)
+            if not isinstance(q, queue.Queue):
+                q = queue.Queue()
+                self._fg_shadow_queue = q
+            lock = getattr(self, "_fg_shadow_thread_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._fg_shadow_thread_lock = lock
+            with lock:
+                worker = getattr(self, "_fg_shadow_thread", None)
+                if worker is None or not worker.is_alive():
+                    worker = threading.Thread(
+                        target=self._failed_gap_shadow_worker,
+                        name="fg-shadow", daemon=True)
+                    self._fg_shadow_thread = worker
+                    worker.start()
+            q.put((dict(candle), index))
+        except Exception as exc:
+            logging.debug("[FG-SHADOW] %s could not queue candle: %s",
+                          index, exc)
+
+    def _failed_gap_shadow_worker(self) -> None:
+        """Serial background consumer for failed-gap shadow candles."""
+        q = getattr(self, "_fg_shadow_queue", None)
+        if not isinstance(q, queue.Queue):
+            return
+        while True:
+            item = q.get()
+            try:
+                if item is None:
+                    return
+                candle, index = item
+                self._process_failed_gap_shadow_candle(candle, index)
+            except Exception:
+                logging.exception("[FG-SHADOW] background worker failed")
+            finally:
+                q.task_done()
+
+    def _process_failed_gap_shadow_candle(self, candle: dict,
+                                          index: str) -> None:
+        """Prefetch quotes off the ticker thread, then apply both shadow arms."""
+        try:
+            self._fg_prefetch_shadow_quotes(candle, index)
+        except Exception as exc:
+            logging.debug("[FG-SHADOW] %s option prefetch failed: %s",
+                          index, exc)
+        try:
+            bar_start = candle.get("start")
+            with self.lock:
+                # A candle queued just before midnight / day roll must not
+                # mutate the new session's shadow state.
+                current_day = getattr(self, "current_day", None)
+                bar_date = (bar_start.date()
+                            if isinstance(bar_start, datetime) else None)
+                if current_day is not None and bar_date is not None                         and bar_date != current_day:
+                    logging.debug(
+                        "[FG-SHADOW] %s dropping stale queued bar %s (day %s)",
+                        index, bar_start, current_day)
+                    return
+                self._on_failed_gap_shadow_candle(candle, index)
+                self._on_failed_gap_down_shadow_candle(candle, index)
+        except Exception:
+            logging.exception("[FG-SHADOW] %s background candle failed", index)
+
+    def _wait_failed_gap_shadow_idle(self,
+                                     timeout: Optional[float] = None) -> None:
+        """Wait (bounded) for queued shadow candles to finish processing."""
+        thread = getattr(self, "_fg_shadow_thread", None)
+        q = getattr(self, "_fg_shadow_queue", None)
+        if thread is None or not thread.is_alive() or not isinstance(q, queue.Queue):
+            return
+        if timeout is None:
+            try:
+                wait = max(5.0, 8.0 * float(getattr(
+                    self.cfg, "fg_quote_wait_seconds", 1.0) or 0.0))
+            except Exception:
+                wait = 8.0
+        else:
+            wait = max(0.0, float(timeout))
+        deadline = time_mod.monotonic() + wait
+        while getattr(q, "unfinished_tasks", 0) > 0 \
+                and time_mod.monotonic() < deadline:
+            time_mod.sleep(0.05)
+
+    def _stop_failed_gap_shadow_worker(self,
+                                       timeout: Optional[float] = None) -> None:
+        """Drain the shadow queue and ask its background worker to exit."""
+        self._wait_failed_gap_shadow_idle(timeout=timeout)
+        thread = getattr(self, "_fg_shadow_thread", None)
+        q = getattr(self, "_fg_shadow_queue", None)
+        if thread is None or not thread.is_alive() or not isinstance(q, queue.Queue):
+            return
+        try:
+            q.put(None)
+        except Exception:
+            return
+        thread.join(timeout=2.0)
+
+    def _fg_quote_pool_get(self) -> ThreadPoolExecutor:
+        pool = getattr(self, "_fg_quote_pool", None)
+        if isinstance(pool, ThreadPoolExecutor):
+            return pool
+        lock = getattr(self, "_fg_quote_pool_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._fg_quote_pool_lock = lock
+        with lock:
+            pool = getattr(self, "_fg_quote_pool", None)
+            if not isinstance(pool, ThreadPoolExecutor):
+                pool = ThreadPoolExecutor(max_workers=1,
+                                          thread_name_prefix="fg-quote")
+                self._fg_quote_pool = pool
+            return pool
+
     def _fg_option_blank_fields(self, opt_type: Optional[str] = None) -> dict:
         """Full option column set so the CSV schema is stable from row one."""
         return {
@@ -5826,11 +5966,12 @@ class LivePaperTrader:
     def _fg_option_ltp(self, symbol: str, index: str) -> Optional[float]:
         """One-shot REST LTP for a shadow option contract (never raises).
 
-        Shadow quotes are sampled on 15m bar closes and at signal time, so a
-        single attempt in a helper thread with a strict deadline keeps a dead
-        feed from stalling the live ticker thread. The normal candle path
-        prefetches quotes outside self.lock; this bounded call is the fallback
-        for direct handler calls, force-close hooks and tests.
+        Shadow quotes run on the dedicated shadow worker (never the WebSocket
+        ticker thread). Each call uses one reusable single-worker executor and
+        a strict deadline; if a request is still in flight, later calls fail
+        open immediately instead of spawning threads or overlapping Kite REST
+        requests. The bounded call remains as the fallback for direct handler
+        calls, force-close hooks and tests.
         """
         fetch = getattr(self, "_fetch_ltp", None)
         if not callable(fetch):
@@ -5853,12 +5994,26 @@ class LivePaperTrader:
             except Exception as exc:
                 box["error"] = exc
 
+        future = None
         try:
-            worker = threading.Thread(
-                target=_work, name=f"fg-quote-{index}", daemon=True)
-            worker.start()
-            worker.join(budget)
-            if worker.is_alive():
+            lock = getattr(self, "_fg_quote_pool_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._fg_quote_pool_lock = lock
+            pool = self._fg_quote_pool_get()
+            with lock:
+                inflight = getattr(self, "_fg_quote_inflight", None)
+                if inflight is not None and not inflight.done():
+                    logging.debug(
+                        "[FG-SHADOW] %s option LTP %s skipped: previous quote "
+                        "still in flight", index, symbol)
+                    return None
+                future = pool.submit(_work)
+                self._fg_quote_inflight = future
+            try:
+                future.result(timeout=budget)
+            except FutureTimeoutError:
+                future.cancel()
                 logging.debug(
                     "[FG-SHADOW] %s option LTP %s timed out after %.2fs",
                     index, symbol, budget)
@@ -5872,6 +6027,16 @@ class LivePaperTrader:
             logging.debug("[FG-SHADOW] %s option LTP %s failed: %s",
                           index, symbol, exc)
             return None
+        finally:
+            if future is not None and future.done():
+                try:
+                    lock = getattr(self, "_fg_quote_pool_lock", None)
+                    if lock is not None:
+                        with lock:
+                            if getattr(self, "_fg_quote_inflight", None) is future:
+                                self._fg_quote_inflight = None
+                except Exception:
+                    pass
 
     def _fg_option_plan_for_bar(self, arm: str, index: str, direction: str,
                                 spot_price: float,
@@ -5977,6 +6142,59 @@ class LivePaperTrader:
                 logging.debug("[FG-SHADOW] %s %s prefetch failed: %s",
                               arm, index, exc)
 
+    def _fg_option_complete_plan(self, index: str, contract: dict,
+                                 quote: Optional[float]) -> dict:
+        """Build a filled plan from resolved contract metadata + a fresh quote.
+
+        Used both when first resolving an ATM contract and when re-pricing an
+        existing contract at the next bar's entry open. A missing quote fails
+        open as `no_ltp` (never falls back to the signal-bar quote).
+        """
+        opt_type = contract.get("option_type")
+        out = self._fg_option_blank_fields(opt_type)
+        for key in ("option_symbol", "option_token", "option_strike",
+                    "option_expiry", "lot_size"):
+            out[key] = contract.get(key)
+        quote = _valid_option_price(quote)
+        if quote is None:
+            out["option_status"] = "no_ltp"
+            return out
+
+        cfg = self.cfg
+        try:
+            slip = max(0.0, float(getattr(cfg, "slippage_points", 0.0) or 0.0))
+            sl_pct = float(getattr(cfg, "sl_pct", 0.20))
+            if not (0.0 < sl_pct < 1.0):
+                raise ValueError("sl_pct out of range")
+            risk_cap = float(risk_for_index(index, cfg))
+            lot_size = int(contract.get("lot_size") or 0)
+            if lot_size <= 0:
+                raise ValueError("lot_size <= 0")
+        except Exception as exc:
+            logging.debug("[FG-SHADOW] %s option sizing config bad: %s",
+                          index, exc)
+            out["option_status"] = "bad_config"
+            return out
+
+        entry_premium = max(0.01, quote + slip)
+        r_per_lot = entry_premium * sl_pct * lot_size
+        lots = int(risk_cap // r_per_lot) if r_per_lot > 0 else 0
+        out.update({
+            "entry_quote": quote,
+            "entry_slip": slip,
+            "entry_premium": entry_premium,
+            "option_sl_pct": sl_pct,
+            "option_stop_premium": entry_premium * (1.0 - sl_pct),
+            "lots": lots if lots >= 1 else 0,
+            "risk_cap": risk_cap,
+        })
+        if lots < 1:
+            out["option_status"] = "size_cap"
+            return out
+        out["option_status"] = "ok"
+        out["planned_risk"] = entry_premium * sl_pct * lots * lot_size
+        return out
+
     def _fg_option_open_plan(self, index: str, direction: str,
                              spot_price: float) -> Optional[dict]:
         """Resolve the ATM option and simulate its entry fill/sizing.
@@ -6026,41 +6244,7 @@ class LivePaperTrader:
             "lot_size": lot_size,
         })
         quote = self._fg_option_ltp(symbol, index)
-        if quote is None:
-            out["option_status"] = "no_ltp"
-            return out
-
-        cfg = self.cfg
-        try:
-            slip = max(0.0, float(getattr(cfg, "slippage_points", 0.0) or 0.0))
-            sl_pct = float(getattr(cfg, "sl_pct", 0.20))
-            if not (0.0 < sl_pct < 1.0):
-                raise ValueError("sl_pct out of range")
-            risk_cap = float(risk_for_index(index, cfg))
-        except Exception as exc:
-            logging.debug("[FG-SHADOW] %s option sizing config bad: %s",
-                          index, exc)
-            out["option_status"] = "bad_config"
-            return out
-
-        entry_premium = max(0.01, quote + slip)
-        r_per_lot = entry_premium * sl_pct * lot_size
-        lots = int(risk_cap // r_per_lot) if r_per_lot > 0 else 0
-        out.update({
-            "entry_quote": quote,
-            "entry_slip": slip,
-            "entry_premium": entry_premium,
-            "option_sl_pct": sl_pct,
-            "option_stop_premium": entry_premium * (1.0 - sl_pct),
-            "lots": lots if lots >= 1 else 0,
-            "risk_cap": risk_cap,
-        })
-        if lots < 1:
-            out["option_status"] = "size_cap"
-            return out
-        out["option_status"] = "ok"
-        out["planned_risk"] = entry_premium * sl_pct * lots * lot_size
-        return out
+        return self._fg_option_complete_plan(index, out, quote)
 
     def _fg_option_quote(self, index: str, opt: Optional[dict],
                          bar_start: Optional[datetime] = None) -> Optional[float]:
@@ -6329,7 +6513,18 @@ class LivePaperTrader:
                 self._fg_entry_price[index] = entry_price
                 self._fg_entry_time[index] = candle_start
                 opt = self._fg_option_slot_get("fg", index)
-                if (opt is None
+                if (isinstance(opt, dict)
+                        and opt.get("option_status") == "ok"
+                        and opt.get("option_symbol")):
+                    # The signal bar only produced a provisional quote. Fill
+                    # at the entry bar's fresh quote (prefetched off the
+                    # ticker thread), never at yesterday's signal-bar quote.
+                    entry_quote = self._fg_option_quote(
+                        index, opt, candle_start)
+                    opt = self._fg_option_complete_plan(
+                        index, opt, entry_quote)
+                    self._fg_option_slot_set("fg", index, opt)
+                elif (opt is None
                         or opt.get("option_status") == "no_ltp"):
                     retry = self._fg_option_plan_for_bar(
                         "fg", index, "short", entry_price, candle_start)
@@ -6375,13 +6570,17 @@ class LivePaperTrader:
                 exit_spot = None
                 if stop is not None and high >= stop:
                     exit_reason, exit_spot = "STOP", stop
-                elif candle_start.time() >= dtime(15, 15):
-                    exit_reason, exit_spot = "EOD", close
                 opt = self._fg_option_slot_get("fg", index)
                 quote = self._fg_option_quote(index, opt, candle_start)
+                # Priority: spot STOP > option PREMIUM_STOP > EOD. An option
+                # premium breach on the final 15:15 bar must stay a
+                # PREMIUM_STOP, not be masked by the EOD close label.
                 if (exit_reason is None
                         and self._fg_option_premium_stop_hit(opt, quote)):
                     exit_reason, exit_spot = "PREMIUM_STOP", close
+                elif (exit_reason is None
+                        and candle_start.time() >= dtime(15, 15)):
+                    exit_reason, exit_spot = "EOD", close
                 if exit_reason is not None:
                     self._fg_state[index] = "done"
                     option_exit = (self._fg_option_exit_fields(
@@ -6685,7 +6884,15 @@ class LivePaperTrader:
                 self._fgd_entry_price[index] = entry_price
                 self._fgd_entry_time[index] = candle_start
                 opt = self._fg_option_slot_get("fgd", index)
-                if (opt is None
+                if (isinstance(opt, dict)
+                        and opt.get("option_status") == "ok"
+                        and opt.get("option_symbol")):
+                    entry_quote = self._fg_option_quote(
+                        index, opt, candle_start)
+                    opt = self._fg_option_complete_plan(
+                        index, opt, entry_quote)
+                    self._fg_option_slot_set("fgd", index, opt)
+                elif (opt is None
                         or opt.get("option_status") == "no_ltp"):
                     retry = self._fg_option_plan_for_bar(
                         "fgd", index, "long", entry_price, candle_start)
@@ -6731,13 +6938,14 @@ class LivePaperTrader:
                 exit_spot = None
                 if stop is not None and low <= stop:
                     exit_reason, exit_spot = "STOP", stop
-                elif candle_start.time() >= dtime(15, 15):
-                    exit_reason, exit_spot = "EOD", close
                 opt = self._fg_option_slot_get("fgd", index)
                 quote = self._fg_option_quote(index, opt, candle_start)
                 if (exit_reason is None
                         and self._fg_option_premium_stop_hit(opt, quote)):
                     exit_reason, exit_spot = "PREMIUM_STOP", close
+                elif (exit_reason is None
+                        and candle_start.time() >= dtime(15, 15)):
+                    exit_reason, exit_spot = "EOD", close
                 if exit_reason is not None:
                     self._fgd_state[index] = "done"
                     option_exit = (self._fg_option_exit_fields(
@@ -6900,6 +7108,266 @@ class LivePaperTrader:
             except Exception as exc:
                 logging.debug("Failed-gap-down shadow trade exit log failed for %s: %s",
                               index, exc)
+
+    def _fg_option_from_ledger_row(self, row) -> Optional[dict]:
+        """Reconstruct the option slot from a shadow ledger row."""
+        try:
+            if "option_status" not in row:
+                return None
+            status = row.get("option_status")
+            try:
+                if status is None or pd.isna(status):
+                    return None
+            except Exception:
+                pass
+            status_txt = str(status).strip()
+            if status_txt in ("", "nan", "None"):
+                return None
+            opt_type = row.get("option_type")
+            try:
+                if opt_type is None or pd.isna(opt_type):
+                    opt_type = None
+            except Exception:
+                pass
+            if opt_type is not None:
+                opt_type = str(opt_type)
+            out = self._fg_option_blank_fields(opt_type)
+            for key in list(out):
+                if key not in row:
+                    continue
+                val = row.get(key)
+                try:
+                    if val is None or pd.isna(val):
+                        continue
+                except Exception:
+                    pass
+                if isinstance(val, str) and val.strip() in ("", "nan", "None"):
+                    continue
+                out[key] = val
+            out["option_status"] = status_txt
+            for key in ("option_token", "lot_size", "lots"):
+                if out.get(key) is not None:
+                    try:
+                        out[key] = int(float(out[key]))
+                    except Exception:
+                        out[key] = None
+            for key in ("option_strike", "entry_quote", "entry_slip",
+                        "entry_premium", "option_sl_pct",
+                        "option_stop_premium", "planned_risk", "risk_cap",
+                        "exit_quote", "exit_slip", "exit_premium",
+                        "gross_pnl", "fees", "slippage_cost", "net_pnl",
+                        "option_gross_r", "option_net_r"):
+                if out.get(key) is not None:
+                    try:
+                        out[key] = float(out[key])
+                    except Exception:
+                        out[key] = None
+            return out
+        except Exception:
+            return None
+
+    def _fg_history_eod_close(self, index: str,
+                              entry_date: date) -> Optional[tuple[datetime, float]]:
+        """Last available history bar close for `entry_date` (warm-up cache)."""
+        try:
+            builder = (getattr(self, "candles", None) or {}).get(index)
+            if builder is None:
+                return None
+            bars = list(getattr(builder, "candles", None) or [])
+            current = getattr(builder, "current", None)
+            if isinstance(current, dict):
+                bars.append(current)
+            matches = []
+            for bar in bars:
+                try:
+                    start = bar.get("start")
+                    if isinstance(start, pd.Timestamp):
+                        start = start.to_pydatetime()
+                    if isinstance(start, datetime) and start.date() == entry_date:
+                        close = float(bar["close"])
+                        if np.isfinite(close) and close > 0:
+                            matches.append((start, close))
+                except Exception:
+                    continue
+            if not matches:
+                return None
+            matches.sort(key=lambda item: item[0])
+            return matches[-1]
+        except Exception:
+            return None
+
+    def _reconcile_failed_gap_ledgers(self,
+                                      now: Optional[datetime] = None) -> int:
+        """Adopt/close open shadow rows left by a previous process.
+
+        Stale rows from an earlier session are closed at that session's last
+        available history close (EOD). Same-day open rows are restored into
+        the in-memory `in_trade` state so later bars can stop them out. If no
+        historical close is available the row is still marked with
+        RECONCILE_NO_PRICE so it can never remain an orphan forever; option
+        exit P&L is left blank/fail-open when no historical quote exists.
+        """
+        now = now or now_ist()
+        today = now.date()
+        arms = (
+            ("fg", "failed_gap_shadow", "short", "_fg_trades_csv_path",
+             "_fg_state", "_fg_stop", "_fg_entry_price", "_fg_entry_time"),
+            ("fgd", "failed_gap_down_shadow", "long",
+             "_fgd_trades_csv_path", "_fgd_state", "_fgd_stop",
+             "_fgd_entry_price", "_fgd_entry_time"),
+        )
+
+        def _num(value) -> Optional[float]:
+            try:
+                if value is None or pd.isna(value):
+                    return None
+                out = float(value)
+                return out if np.isfinite(out) else None
+            except Exception:
+                return None
+
+        total = 0
+        for (arm, flag_attr, direction, path_attr, state_attr, stop_attr,
+             entry_price_attr, entry_time_attr) in arms:
+            if not getattr(self.cfg, flag_attr, False):
+                continue
+            path = getattr(self, path_attr, None)
+            if not path or not os.path.exists(path) \
+                    or os.path.getsize(path) == 0:
+                continue
+            try:
+                df = pd.read_csv(path)
+            except Exception as exc:
+                logging.warning(
+                    "[FG-SHADOW] Could not read %s for reconciliation: %s",
+                    path, exc)
+                continue
+            if df.empty:
+                continue
+            if "exit_reason" in df.columns:
+                er = df["exit_reason"]
+                open_mask = er.isna() | er.astype(str).str.strip().isin(
+                    ["", "nan", "None"])
+            else:
+                open_mask = pd.Series(True, index=df.index)
+            open_ids = list(df.index[open_mask])
+            if not open_ids:
+                continue
+            if "entry_time" in df.columns:
+                parsed_entry = pd.to_datetime(df["entry_time"], errors="coerce")
+            else:
+                parsed_entry = pd.Series(pd.NaT, index=df.index)
+
+            # Same-day rows still in session: adopt the latest open row per
+            # index instead of closing a live shadow trade early.
+            live_groups: dict[str, list] = {}
+            for ridx in open_ids:
+                ts = parsed_entry.get(ridx)
+                if pd.isna(ts):
+                    continue
+                try:
+                    edate = ts.date()
+                except Exception:
+                    continue
+                idx_name = (str(df.at[ridx, "index"])
+                            if "index" in df.columns else "")
+                if edate == today and now.time() < dtime(15, 30):
+                    live_groups.setdefault(idx_name, []).append((ts, ridx))
+            adopt_ids = {}
+            for idx_name, rows in live_groups.items():
+                rows.sort(key=lambda item: item[0])
+                adopt_ids[rows[-1][1]] = idx_name
+
+            changed = False
+            for ridx in open_ids:
+                row = df.loc[ridx]
+                index = (str(row.get("index", ""))
+                         if "index" in df.columns else "")
+                opt = self._fg_option_from_ledger_row(row)
+                ts = parsed_entry.get(ridx)
+                if ridx in adopt_ids:
+                    state_map = getattr(self, state_attr, None)
+                    if isinstance(state_map, dict):
+                        state_map[index] = "in_trade"
+                    for attr, value in (
+                            (stop_attr, _num(row.get("stop_spot"))),
+                            (entry_price_attr, _num(row.get("entry_spot"))),
+                            (entry_time_attr,
+                             ts.to_pydatetime() if not pd.isna(ts) else None)):
+                        mapping = getattr(self, attr, None)
+                        if isinstance(mapping, dict):
+                            mapping[index] = value
+                    self._fg_option_slot_set(arm, index, opt)
+                    total += 1
+                    logging.info(
+                        "[FG-SHADOW] Restored open %s shadow trade for %s "
+                        "from ledger entry %s", direction, index, ts)
+                    continue
+
+                entry_dt = (ts.to_pydatetime()
+                            if not pd.isna(ts) else None)
+                entry_date = entry_dt.date() if entry_dt is not None else None
+                if entry_date is None:
+                    exit_reason = "RECONCILE_NO_PRICE"
+                    exit_dt, exit_price = None, None
+                elif entry_date == today:
+                    exit_reason = "RECONCILE_DUPLICATE"
+                    exit_dt, exit_price = None, None
+                else:
+                    hist = self._fg_history_eod_close(index, entry_date)
+                    if hist is not None:
+                        exit_dt, exit_price = hist
+                        exit_reason = "EOD"
+                    else:
+                        exit_reason = "RECONCILE_NO_PRICE"
+                        exit_dt, exit_price = None, None
+
+                for col in ("exit_time", "exit_spot", "exit_reason",
+                            "move_pts", "r_multiple"):
+                    if col not in df.columns:
+                        df[col] = np.nan
+                    df[col] = df[col].astype(object)
+                entry_val = _num(row.get("entry_spot"))
+                stop_val = _num(row.get("stop_spot"))
+                move_pts = None
+                r_multiple = None
+                if exit_price is not None and entry_val is not None:
+                    if direction == "short":
+                        move_pts = entry_val - exit_price
+                        risk = (stop_val - entry_val
+                                if stop_val is not None else None)
+                    else:
+                        move_pts = exit_price - entry_val
+                        risk = (entry_val - stop_val
+                                if stop_val is not None else None)
+                    if move_pts is not None and risk is not None and risk > 0:
+                        r_multiple = move_pts / risk
+                df.at[ridx, "exit_time"] = (
+                    exit_dt if exit_dt is not None else None)
+                df.at[ridx, "exit_spot"] = (
+                    float(exit_price) if exit_price is not None else None)
+                df.at[ridx, "exit_reason"] = exit_reason
+                df.at[ridx, "move_pts"] = move_pts
+                df.at[ridx, "r_multiple"] = r_multiple
+                if opt is not None:
+                    option_exit = self._fg_option_exit_fields(
+                        index, opt, None, exit_reason)
+                    if option_exit is not None:
+                        for col, val in option_exit.items():
+                            if col not in df.columns:
+                                df[col] = np.nan
+                            df[col] = df[col].astype(object)
+                            df.at[ridx, col] = val
+                changed = True
+                total += 1
+                logging.warning(
+                    "[FG-SHADOW] Reconciled stale open %s shadow trade for "
+                    "%s (%s) -> %s at %s",
+                    direction, index, entry_dt, exit_reason, exit_price)
+            if changed:
+                with self._csv_lock:
+                    df.to_csv(path, index=False, encoding="utf-8")
+        return total
 
     def _soft_daily_row(self) -> dict:
         """Soft observability summary columns for daily.csv."""
