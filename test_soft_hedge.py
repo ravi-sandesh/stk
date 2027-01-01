@@ -1054,6 +1054,23 @@ def test_daily_report_market_retrospective():
           "paper-only" in suggestion.lower(), suggestion)
 
 
+def _bind_fg_option_helpers(d, mod):
+    """Bind failed-gap option helpers onto lightweight test dummies."""
+    import types
+    cls = mod.LivePaperTrader
+    for name in (
+        "_fg_option_blank_fields", "_fg_option_ltp",
+        "_fg_option_open_plan", "_fg_option_quote",
+        "_fg_option_plan_for_bar",
+        "_fg_option_exit_fields", "_fg_option_premium_stop_hit",
+        "_fg_option_slot_get", "_fg_option_slot_set",
+        "_fg_prefetch_shadow_quotes",
+        "_fg_log_shadow_entry", "_fg_log_shadow_exit",
+    ):
+        setattr(d, name, types.MethodType(getattr(cls, name), d))
+    return d
+
+
 def _fg_make_dummy(mod):
     """Minimal in-memory trader for failed-gap shadow state-machine tests."""
     import threading
@@ -1088,6 +1105,7 @@ def _fg_make_dummy(mod):
     d._fg_log_signal = lambda *a: None
     d._fg_log_trade = lambda *a: None
     d._fg_log_trade_exit = lambda *a: None
+    _bind_fg_option_helpers(d, mod)
     return d
 
 
@@ -1139,7 +1157,119 @@ def _fgd_make_dummy(mod, tmpdir=None, **cfg_overrides):
     d._fgd_log_signal = lambda *a: mod.LivePaperTrader._fgd_log_signal(d, *a)
     d._fgd_log_trade = lambda *a: mod.LivePaperTrader._fgd_log_trade(d, *a)
     d._fgd_log_trade_exit = lambda *a: mod.LivePaperTrader._fgd_log_trade_exit(d, *a)
+    _bind_fg_option_helpers(d, mod)
     return d
+
+
+def _fg_option_dummy(mod, arm="fg", tmpdir=None, quotes=None,
+                     fetch_none=False, resolve_none=False, **cfg_overrides):
+    """Minimal trader with fake ATM resolution and REST LTP for option sim."""
+    import tempfile
+    import threading
+    import types
+    from datetime import date, time as dtime
+    from types import SimpleNamespace
+
+    cfg_kwargs = dict(
+        failed_gap_shadow=(arm == "fg"),
+        failed_gap_down_shadow=(arm == "fgd"),
+        fg_gap_min_pct=0.10,
+        fg_last_signal_time=dtime(13, 0),
+        sl_pct=0.20,
+        slippage_points=0.5,
+        max_risk_per_trade=6000.0,
+        fg_quote_wait_seconds=1.0,
+    )
+    cfg_kwargs.update(cfg_overrides)
+    d = SimpleNamespace()
+    d.cfg = mod.StrategyConfig(**cfg_kwargs)
+    d.indices = ["NIFTY"]
+    for prefix in ("_fg", "_fgd"):
+        for suffix in (
+            "_state", "_day_open", "_gap_pct", "_morning_high",
+            "_morning_low", "_mc_low", "_mc_high", "_failure_time",
+            "_signal_time", "_signal_close", "_stop", "_entry_price",
+            "_entry_time", "_option",
+        ):
+            setattr(d, prefix + suffix, {"NIFTY": None})
+    d._today_open = {"NIFTY": None}
+    d._day_open_gap = {"NIFTY": None}
+    d._prev_close = {"NIFTY": 25000.0}
+    d.last_spot_price = {"NIFTY": None}
+    d.whiplash_latest = {"NIFTY": {}}
+    d.arbitrage_latest = {"NIFTY": {}}
+    d.option_positioning = {"NIFTY": {}}
+    d.constituent_impact_snapshots = {"NIFTY": {}}
+    d._fg_quote_cache = {"NIFTY": {}}
+    d._fg_plan_cache = {"NIFTY": {}}
+    d._fg_prefetch_bar = {"NIFTY": None}
+    d._csv_lock = threading.RLock()
+    d.quotes = quotes if quotes is not None else {}
+    d.fetch_calls = []
+    d.resolve_calls = []
+
+    tmpdir = tmpdir or tempfile.mkdtemp(prefix="fg_opt_")
+    d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
+    d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
+    d._fgd_signals_csv_path = str(Path(tmpdir) / "fgd_signals.csv")
+    d._fgd_trades_csv_path = str(Path(tmpdir) / "fgd.csv")
+
+    def _append(path, row):
+        pd.DataFrame([row]).to_csv(
+            path, mode="a",
+            header=(not os.path.exists(path)
+                    or os.path.getsize(path) == 0),
+            index=False, encoding="utf-8")
+
+    d._append_csv_row = _append
+    d._fg_soft_fields = lambda index: {}
+    cls = mod.LivePaperTrader
+    for name in ("_fg_log_signal", "_fg_log_trade", "_fg_log_trade_exit",
+                 "_fgd_log_signal", "_fgd_log_trade", "_fgd_log_trade_exit"):
+        setattr(d, name, types.MethodType(getattr(cls, name), d))
+    _bind_fg_option_helpers(d, mod)
+
+    def _resolve(spot, option_type, index, with_reason=False):
+        d.resolve_calls.append((float(spot), option_type, index))
+        if resolve_none:
+            return (None, "no_contract") if with_reason else None
+        symbol = f"NIFTY26DEC25000{option_type}"
+        token = 5001 if option_type == "CE" else 5000
+        value = (symbol, token, 25, date(2026, 12, 31), 25000.0)
+        return (value, "") if with_reason else value
+
+    d._resolve_atm_option = _resolve
+
+    def _fetch_ltp(symbol, exchange="NFO", attempts=None):
+        d.fetch_calls.append((symbol, exchange, attempts))
+        if fetch_none:
+            return None
+        return d.quotes[symbol]
+
+    d._fetch_ltp = _fetch_ltp
+    return d
+
+
+def _fg_option_step(d, mod, arm, hh, mm, op, hi, lo, cl, quote=None,
+                    prefetch=True):
+    """Send one closed 15m bar through option prefetch + shadow handler."""
+    symbol = ("NIFTY26DEC25000PE" if arm == "fg"
+              else "NIFTY26DEC25000CE")
+    if quote is not None:
+        d.quotes[symbol] = quote
+    bar = _fg_bar(hh, mm, op, hi, lo, cl)
+    before = len(d.fetch_calls)
+    if prefetch:
+        d._fg_prefetch_shadow_quotes(bar, "NIFTY")
+    prefetch_calls = len(d.fetch_calls) - before
+    before_handler = len(d.fetch_calls)
+    if arm == "fg":
+        mod.LivePaperTrader._on_failed_gap_shadow_candle(d, bar, "NIFTY")
+    else:
+        mod.LivePaperTrader._on_failed_gap_down_shadow_candle(
+            d, bar, "NIFTY")
+    handler_calls = len(d.fetch_calls) - before_handler
+    return prefetch_calls, handler_calls
 
 
 def _fg_bar(hh, mm, op, hi, lo, cl):
@@ -1198,6 +1328,7 @@ def test_failed_gap_shadow_gap_below_threshold():
     d._fg_log_signal = lambda *a: mod.LivePaperTrader._fg_log_signal(d, *a)
     d._fg_log_trade = lambda *a: mod.LivePaperTrader._fg_log_trade(d, *a)
     d._fg_log_trade_exit = lambda *a: mod.LivePaperTrader._fg_log_trade_exit(d, *a)
+    _bind_fg_option_helpers(d, mod)
     tmpdir = tempfile.mkdtemp(prefix="fg_test_")
     d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
     d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
@@ -1297,6 +1428,7 @@ def test_failed_gap_shadow_gap_down_no_signal():
         df.at[idx, "r_multiple"] = r_multiple
         df.to_csv(path, index=False, encoding="utf-8")
     d._fg_log_trade_exit = _fg_log_trade_exit_dummy
+    _bind_fg_option_helpers(d, mod)
     tmpdir = tempfile.mkdtemp(prefix="fg_test_")
     d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
     d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
@@ -1396,6 +1528,7 @@ def test_failed_gap_shadow_full_short_trade():
         df.at[idx, "r_multiple"] = r_multiple
         df.to_csv(path, index=False, encoding="utf-8")
     d._fg_log_trade_exit = _fg_log_trade_exit_dummy
+    _bind_fg_option_helpers(d, mod)
     tmpdir = tempfile.mkdtemp(prefix="fg_test_")
     d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
     d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
@@ -1515,6 +1648,7 @@ def test_failed_gap_shadow_eod_exit():
     d._fg_log_signal = lambda *a: mod.LivePaperTrader._fg_log_signal(d, *a)
     d._fg_log_trade = lambda *a: mod.LivePaperTrader._fg_log_trade(d, *a)
     d._fg_log_trade_exit = lambda *a: mod.LivePaperTrader._fg_log_trade_exit(d, *a)
+    _bind_fg_option_helpers(d, mod)
     tmpdir = tempfile.mkdtemp(prefix="fg_test_")
     d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
     d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
@@ -1772,6 +1906,7 @@ def test_failed_gap_shadow_one_signal_per_day():
         df.at[idx, "r_multiple"] = r_multiple
         df.to_csv(path, index=False, encoding="utf-8")
     d._fg_log_trade_exit = _fg_log_trade_exit_dummy
+    _bind_fg_option_helpers(d, mod)
     tmpdir = tempfile.mkdtemp(prefix="fg_test_")
     d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
     d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
@@ -1885,6 +2020,7 @@ def test_failed_gap_shadow_cutoff():
         df.at[idx, "r_multiple"] = r_multiple
         df.to_csv(path, index=False, encoding="utf-8")
     d._fg_log_trade_exit = _fg_log_trade_exit_dummy
+    _bind_fg_option_helpers(d, mod)
     tmpdir = tempfile.mkdtemp(prefix="fg_test_")
     d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
     d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
@@ -1987,6 +2123,7 @@ def test_failed_gap_shadow_disabled_by_default():
         df.at[idx, "r_multiple"] = r_multiple
         df.to_csv(path, index=False, encoding="utf-8")
     d._fg_log_trade_exit = _fg_log_trade_exit_dummy
+    _bind_fg_option_helpers(d, mod)
     tmpdir = tempfile.mkdtemp(prefix="fg_test_")
     d._fg_signals_csv_path = str(Path(tmpdir) / "fg_signals.csv")
     d._fg_trades_csv_path = str(Path(tmpdir) / "fg.csv")
@@ -2309,6 +2446,292 @@ def test_failed_gap_down_shadow_daily_report():
           and abs(res["net_r"] - 35.0 / 45.0) < 1e-9
           and abs(res["net_pts"] - 35.0) < 1e-9,
           str(res))
+
+
+def test_failed_gap_shadow_option_short_premium_costs_slippage():
+    """SHORT arm simulates ATM PE premium, fees, slippage and EOD net P&L."""
+    mod = _fgd_load_main("fg_opt_short_test")
+    d = _fg_option_dummy(mod, arm="fg")
+    pe = "NIFTY26DEC25000PE"
+
+    # 09:15 gap up -> armed; 09:30 mother bar; 09:45 failure; 10:00 signal.
+    _fg_option_step(d, mod, "fg", 9, 15, 25050, 25060, 25040, 25050, 100.0)
+    _fg_option_step(d, mod, "fg", 9, 30, 25050, 25070, 25040, 25060)
+    _fg_option_step(d, mod, "fg", 9, 45, 25040, 25050, 25030, 25035)
+    pre_calls, handler_calls = _fg_option_step(
+        d, mod, "fg", 10, 0, 25040, 25050, 25030, 25038, 100.0)
+    check("fg option: signal plan prefetched once",
+          pre_calls == 1 and handler_calls == 0,
+          f"prefetch={pre_calls} handler={handler_calls}")
+    opt = d._fg_option["NIFTY"]
+    check("fg option: short resolves ATM PE and sizes lots",
+          d.resolve_calls[-1][1] == "PE"
+          and opt is not None and opt["option_status"] == "ok"
+          and opt["option_type"] == "PE"
+          and opt["option_symbol"] == pe
+          and opt["lots"] == 11
+          and abs(opt["entry_premium"] - 100.5) < 1e-9
+          and abs(opt["option_stop_premium"] - 80.4) < 1e-9,
+          str(opt))
+
+    # Entry bar (10:15) and an in-trade bar (10:30), then EOD at 15:15.
+    pre_calls, handler_calls = _fg_option_step(
+        d, mod, "fg", 10, 15, 25040, 25060, 25030, 25035, 130.0)
+    check("fg option: entry bar uses only prefetched quote",
+          pre_calls == 1 and handler_calls == 0,
+          f"prefetch={pre_calls} handler={handler_calls}")
+    pre_calls, handler_calls = _fg_option_step(
+        d, mod, "fg", 10, 30, 25040, 25050, 25030, 25040, 120.0)
+    check("fg option: in-trade premium check bounded to prefetch",
+          pre_calls == 1 and handler_calls == 0,
+          f"prefetch={pre_calls} handler={handler_calls}")
+    pre_calls, handler_calls = _fg_option_step(
+        d, mod, "fg", 15, 15, 25040, 25050, 25020, 25030, 125.0)
+    check("fg option: EOD exit uses prefetched quote",
+          pre_calls == 1 and handler_calls == 0,
+          f"prefetch={pre_calls} handler={handler_calls}")
+
+    trd = pd.read_csv(d._fg_trades_csv_path)
+    row = trd.iloc[0]
+    exp_gross = (124.5 - 100.5) * 11 * 25
+    exp_fees = sum(mod.zerodha_friction_components(
+        11, 25, 100.5, 124.5).values())
+    exp_slip = 0.5 * 2 * 11 * 25
+    check("fg option: EOD option gross/fees/slip/net computed",
+          row["option_status"] == "ok"
+          and row["exit_reason"] == "EOD"
+          and row["option_exit_status"] == "ok"
+          and row["option_exit_reason"] == "EOD"
+          and abs(float(row["entry_quote"]) - 100.0) < 1e-9
+          and abs(float(row["entry_slip"]) - 0.5) < 1e-9
+          and abs(float(row["exit_quote"]) - 125.0) < 1e-9
+          and abs(float(row["exit_premium"]) - 124.5) < 1e-9
+          and abs(float(row["gross_pnl"]) - exp_gross) < 1e-6
+          and abs(float(row["fees"]) - exp_fees) < 1e-6
+          and abs(float(row["slippage_cost"]) - exp_slip) < 1e-6
+          and abs(float(row["net_pnl"]) - (exp_gross - exp_fees)) < 1e-6
+          and abs(float(row["option_net_r"])
+                  - (exp_gross - exp_fees) / opt["planned_risk"]) < 1e-9,
+          row.to_dict())
+
+
+def test_failed_gap_down_option_premium_stop_and_ledger():
+    """LONG arm buys ATM CE and exits PREMIUM_STOP on option LTP drop."""
+    mod = _fgd_load_main("fgd_opt_stop_test")
+    d = _fg_option_dummy(mod, arm="fgd")
+    ce = "NIFTY26DEC25000CE"
+
+    _fg_option_step(d, mod, "fgd", 9, 15, 24950, 24970, 24930, 24950, 100.0)
+    _fg_option_step(d, mod, "fgd", 9, 30, 24950, 24965, 24940, 24948)
+    _fg_option_step(d, mod, "fgd", 9, 45, 24948, 24962, 24944, 24955)
+    _fg_option_step(d, mod, "fgd", 10, 0, 24955, 24980, 24950, 24970, 100.0)
+    opt = d._fgd_option["NIFTY"]
+    check("fgd option: long resolves ATM CE",
+          d.resolve_calls[-1][1] == "CE"
+          and opt is not None and opt["option_type"] == "CE"
+          and opt["option_symbol"] == ce
+          and abs(opt["option_stop_premium"] - 80.4) < 1e-9,
+          str(opt))
+    _fg_option_step(d, mod, "fgd", 10, 15, 24975, 24990, 24940, 24972, 120.0)
+    check("fgd option: entry bar no stop -> in_trade",
+          d._fgd_state["NIFTY"] == "in_trade", str(d._fgd_state["NIFTY"]))
+    pre_calls, handler_calls = _fg_option_step(
+        d, mod, "fgd", 10, 30, 24972, 24990, 24945, 24980, 80.0)
+    check("fgd option: premium stop uses prefetched LTP only",
+          pre_calls == 1 and handler_calls == 0,
+          f"prefetch={pre_calls} handler={handler_calls}")
+    check("fgd option: premium stop sets done",
+          d._fgd_state["NIFTY"] == "done", str(d._fgd_state["NIFTY"]))
+
+    trd = pd.read_csv(d._fgd_trades_csv_path)
+    row = trd.iloc[0]
+    exp_gross = (79.5 - 100.5) * 11 * 25
+    exp_fees = sum(mod.zerodha_friction_components(
+        11, 25, 100.5, 79.5).values())
+    check("fgd option: PREMIUM_STOP row has option P&L and costs",
+          row["strategy"] == "failed_gap_long"
+          and row["exit_reason"] == "PREMIUM_STOP"
+          and row["option_exit_reason"] == "PREMIUM_STOP"
+          and abs(float(row["exit_quote"]) - 80.0) < 1e-9
+          and abs(float(row["exit_premium"]) - 79.5) < 1e-9
+          and abs(float(row["gross_pnl"]) - exp_gross) < 1e-6
+          and abs(float(row["fees"]) - exp_fees) < 1e-6
+          and abs(float(row["net_pnl"]) - (exp_gross - exp_fees)) < 1e-6,
+          row.to_dict())
+
+    # One trade per day: later bars must not open another position.
+    _fg_option_step(d, mod, "fgd", 10, 45, 24980, 24990, 24945, 24985, 50.0)
+    trd2 = pd.read_csv(d._fgd_trades_csv_path)
+    check("fgd option: no second option trade after premium stop",
+          len(trd2) == 1, f"rows={len(trd2)}")
+
+
+def _fg_short_option_bars(d, mod):
+    _fg_option_step(d, mod, "fg", 9, 15, 25050, 25060, 25040, 25050, 100.0)
+    _fg_option_step(d, mod, "fg", 9, 30, 25050, 25070, 25040, 25060)
+    _fg_option_step(d, mod, "fg", 9, 45, 25040, 25050, 25030, 25035)
+    _fg_option_step(d, mod, "fg", 10, 0, 25040, 25050, 25030, 25038, 100.0)
+    _fg_option_step(d, mod, "fg", 10, 15, 25040, 25060, 25030, 25035, 130.0)
+    _fg_option_step(d, mod, "fg", 15, 15, 25040, 25050, 25020, 25030, 125.0)
+
+
+def test_failed_gap_shadow_option_fail_open_missing_quote_and_size_cap():
+    """Missing LTP, no contract and too-small risk cap keep spot ledger working."""
+    mod = _fgd_load_main("fg_opt_failopen_test")
+
+    # Missing option LTP at signal and entry: trade still logs spot proxy only.
+    d = _fg_option_dummy(mod, arm="fg", fetch_none=True)
+    _fg_short_option_bars(d, mod)
+    trd = pd.read_csv(d._fg_trades_csv_path)
+    row = trd.iloc[0]
+    check("fg option fail-open: no_ltp status logged",
+          row["option_status"] == "no_ltp"
+          and row["option_symbol"] == "NIFTY26DEC25000PE"
+          and pd.isna(row["entry_premium"]) and pd.isna(row["net_pnl"]),
+          row.to_dict())
+    check("fg option fail-open: spot trade still closes EOD",
+          row["exit_reason"] == "EOD"
+          and abs(float(row["exit_spot"]) - 25030.0) < 1e-9
+          and row["option_exit_status"] == "no_option_entry",
+          row.to_dict())
+
+    # Risk cap below one lot's premium stop risk -> size_cap, no option P&L.
+    d2 = _fg_option_dummy(mod, arm="fg", max_risk_per_trade=100.0)
+    _fg_short_option_bars(d2, mod)
+    row2 = pd.read_csv(d2._fg_trades_csv_path).iloc[0]
+    check("fg option fail-open: size_cap logged with 0 lots",
+          row2["option_status"] == "size_cap"
+          and int(row2["lots"]) == 0
+          and pd.isna(row2["net_pnl"])
+          and row2["option_exit_status"] == "no_option_entry"
+          and row2["exit_reason"] == "EOD",
+          row2.to_dict())
+
+    # No ATM contract in the chain -> no_contract, spot trade unaffected.
+    d3 = _fg_option_dummy(mod, arm="fg", resolve_none=True)
+    _fg_option_step(d3, mod, "fg", 9, 15, 25050, 25060, 25040, 25050)
+    _fg_option_step(d3, mod, "fg", 9, 30, 25050, 25070, 25040, 25060)
+    _fg_option_step(d3, mod, "fg", 9, 45, 25040, 25050, 25030, 25035)
+    _fg_option_step(d3, mod, "fg", 10, 0, 25040, 25050, 25030, 25038)
+    _fg_option_step(d3, mod, "fg", 10, 15, 25040, 25060, 25030, 25035)
+    row3 = pd.read_csv(d3._fg_trades_csv_path).iloc[0]
+    check("fg option fail-open: no_contract logged and spot entry kept",
+          row3["option_status"] == "no_contract"
+          and abs(float(row3["entry_spot"]) - 25040.0) < 1e-9
+          and pd.isna(row3["entry_premium"]),
+          row3.to_dict())
+
+
+def test_failed_gap_shadow_option_premium_stop_on_entry_bar():
+    """Option premium stop can trigger on the entry bar after spot stop misses."""
+    mod = _fgd_load_main("fg_opt_entry_stop_test")
+    d = _fg_option_dummy(mod, arm="fg")
+    _fg_option_step(d, mod, "fg", 9, 15, 25050, 25060, 25040, 25050, 100.0)
+    _fg_option_step(d, mod, "fg", 9, 30, 25050, 25070, 25040, 25060)
+    _fg_option_step(d, mod, "fg", 9, 45, 25040, 25050, 25030, 25035)
+    _fg_option_step(d, mod, "fg", 10, 0, 25040, 25050, 25030, 25038, 100.0)
+    # Entry bar high 25060 < spot stop 25070, but option LTP 75 <= 80.4 stop.
+    pre_calls, handler_calls = _fg_option_step(
+        d, mod, "fg", 10, 15, 25040, 25060, 25030, 25035, 75.0)
+    check("fg option: entry-bar premium stop bounded to prefetch",
+          pre_calls == 1 and handler_calls == 0,
+          f"prefetch={pre_calls} handler={handler_calls}")
+    row = pd.read_csv(d._fg_trades_csv_path).iloc[0]
+    check("fg option: entry-bar premium stop exits PREMIUM_STOP",
+          d._fg_state["NIFTY"] == "done"
+          and row["exit_reason"] == "PREMIUM_STOP"
+          and row["option_exit_reason"] == "PREMIUM_STOP"
+          and abs(float(row["exit_quote"]) - 75.0) < 1e-9
+          and abs(float(row["exit_premium"]) - 74.5) < 1e-9
+          and abs(float(row["exit_spot"]) - 25035.0) < 1e-9,
+          row.to_dict())
+
+
+def test_failed_gap_shadow_daily_report_option_stats():
+    """fg_shadow_daily aggregates option net/gross/fees/slip/premium stops."""
+    import importlib.util
+    from datetime import date
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "daily_report.py")
+    spec = importlib.util.spec_from_file_location("fg_opt_dr_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fg_opt_dr_mod"] = mod
+    spec.loader.exec_module(mod)
+
+    target = date(2026, 12, 29)
+    tmpdir = tempfile.mkdtemp(prefix="fg_opt_dr_")
+    sig_path = Path(tmpdir) / "fg_signals.csv"
+    trd_path = Path(tmpdir) / "fg.csv"
+    pd.DataFrame([{
+        "date": "2026-12-29", "index": "NIFTY",
+        "strategy": "failed_gap_short",
+        "signal_time": "2026-12-29 10:00:00",
+    }, {
+        "date": "2026-12-29", "index": "BANKNIFTY",
+        "strategy": "failed_gap_short",
+        "signal_time": "2026-12-29 10:15:00",
+    }]).to_csv(sig_path, index=False)
+    pd.DataFrame([{
+        "date": "2026-12-29", "index": "NIFTY",
+        "strategy": "failed_gap_short",
+        "entry_time": "2026-12-29 10:15:00", "entry_spot": 25040.0,
+        "stop_spot": 25070.0, "risk_pts": 30.0,
+        "exit_time": "2026-12-29 15:15:00", "exit_spot": 25030.0,
+        "exit_reason": "EOD", "move_pts": 10.0, "r_multiple": 10.0 / 30.0,
+        "mfe_pts": 1.0, "mae_pts": 1.0,
+        "option_status": "ok", "entry_premium": 100.5, "option_sl_pct": 0.2,
+        "option_stop_premium": 80.4, "lots": 10, "lot_size": 25,
+        "option_exit_status": "ok", "option_exit_reason": "EOD",
+        "gross_pnl": 1200.0, "fees": 200.0, "slippage_cost": 50.0,
+        "net_pnl": 1000.0, "option_net_r": 0.5,
+    }, {
+        "date": "2026-12-29", "index": "BANKNIFTY",
+        "strategy": "failed_gap_short",
+        "entry_time": "2026-12-29 10:30:00", "entry_spot": 50000.0,
+        "stop_spot": 50050.0, "risk_pts": 50.0,
+        "exit_time": "2026-12-29 11:00:00", "exit_spot": 49980.0,
+        "exit_reason": "PREMIUM_STOP", "move_pts": 20.0,
+        "r_multiple": 20.0 / 50.0, "mfe_pts": 1.0, "mae_pts": 1.0,
+        "option_status": "ok", "entry_premium": 200.5, "option_sl_pct": 0.2,
+        "option_stop_premium": 160.4, "lots": 2, "lot_size": 15,
+        "option_exit_status": "ok", "option_exit_reason": "PREMIUM_STOP",
+        "gross_pnl": -400.0, "fees": 100.0, "slippage_cost": 25.0,
+        "net_pnl": -500.0, "option_net_r": -0.25,
+    }, {
+        "date": "2026-12-29", "index": "NIFTY",
+        "strategy": "failed_gap_short",
+        "entry_time": "2026-12-29 12:00:00", "entry_spot": 25100.0,
+        "stop_spot": 25120.0, "risk_pts": 20.0,
+        "exit_time": "2026-12-29 15:15:00", "exit_spot": 25100.0,
+        "exit_reason": "EOD", "move_pts": 0.0, "r_multiple": 0.0,
+        "mfe_pts": 0.0, "mae_pts": 0.0,
+        "option_status": "no_ltp", "entry_premium": None,
+        "net_pnl": None, "gross_pnl": None, "fees": None,
+        "slippage_cost": None, "option_net_r": None,
+    }]).to_csv(trd_path, index=False)
+
+    res = mod.fg_shadow_daily(sig_path, trd_path, target)
+    check("fg option report: counts and P&L totals",
+          res["signals"] == 2 and res["entries"] == 3
+          and res["option_entries"] == 2
+          and res["option_wins"] == 1 and res["option_losses"] == 1
+          and abs(res["option_net_pnl"] - 500.0) < 1e-9
+          and abs(res["option_gross_pnl"] - 800.0) < 1e-9
+          and abs(res["option_fees"] - 300.0) < 1e-9
+          and abs(res["option_slippage_cost"] - 75.0) < 1e-9
+          and abs(res["option_net_r"] - 0.25) < 1e-9
+          and res["premium_stops"] == 1,
+          str(res))
+    nifty = res["by_index"]["NIFTY"]
+    bank = res["by_index"]["BANKNIFTY"]
+    check("fg option report: per-index option stats",
+          nifty["option_entries"] == 1
+          and abs(nifty["option_net_pnl"] - 1000.0) < 1e-9
+          and bank["option_entries"] == 1
+          and abs(bank["option_net_pnl"] + 500.0) < 1e-9
+          and bank["premium_stops"] == 1
+          and nifty["premium_stops"] == 0,
+          f"NIFTY={nifty} BANK={bank}")
 
 
 def test_signal_quality_uses_gex_proxy():
@@ -2750,6 +3173,13 @@ def test_main_bot_day_roll_resets_soft_shadow_state():
                  "_fgd_signal_time", "_fgd_signal_close", "_fgd_stop",
                  "_fgd_entry_price", "_fgd_entry_time"):
         setattr(d, name, {i: "stale" for i in d.indices})
+    d._fg_option = {i: {"option_status": "ok"} for i in d.indices}
+    d._fgd_option = {i: {"option_status": "ok"} for i in d.indices}
+    d._fg_quote_cache = {i: {"NIFTY26DEC25000PE": (None, 100.0)}
+                         for i in d.indices}
+    d._fg_plan_cache = {i: {"fg": (None, {"option_status": "ok"})}
+                        for i in d.indices}
+    d._fg_prefetch_bar = {i: "stale" for i in d.indices}
     d.india_vix = 15.0
     d.vix_prev_close = 14.0
 
@@ -2793,6 +3223,13 @@ def test_main_bot_day_roll_resets_soft_shadow_state():
                   and d._fgd_entry_time[i] is None
                   for i in d.indices),
               str(d._fgd_state))
+        check("day roll fix: failed-gap option path/caches reset",
+              all(d._fg_option[i] is None and d._fgd_option[i] is None
+                  and d._fg_quote_cache[i] == {}
+                  and d._fg_plan_cache[i] == {}
+                  and d._fg_prefetch_bar[i] is None
+                  for i in d.indices),
+              f"opt={d._fg_option} qc={d._fg_quote_cache}")
     finally:
         mod.now_ist = old_now
 
@@ -2861,6 +3298,11 @@ def main():
     test_failed_gap_down_shadow_disabled_by_default()
     test_failed_gap_down_backtest_long()
     test_failed_gap_down_shadow_daily_report()
+    test_failed_gap_shadow_option_short_premium_costs_slippage()
+    test_failed_gap_down_option_premium_stop_and_ledger()
+    test_failed_gap_shadow_option_premium_stop_on_entry_bar()
+    test_failed_gap_shadow_option_fail_open_missing_quote_and_size_cap()
+    test_failed_gap_shadow_daily_report_option_stats()
     test_signal_quality_uses_gex_proxy()
     test_daily_report_soft_short_inversion_and_signed_impact()
     test_daily_report_hard_scoring_includes_aborted()

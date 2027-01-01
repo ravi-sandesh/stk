@@ -175,20 +175,61 @@ def fg_shadow_daily(signals_csv: Path, trades_csv: Path,
     """Aggregate the failed-gap shadow arm for a specific date.
 
     Reads the expD virtual signal and trade CSVs (live_paper_trade_log_expD_
-    fg_signals.csv / _fg.csv) and returns per-date stats. Missing files are
-    handled gracefully.
+    fg_signals.csv / _fg.csv, or the _fgd_* long ledger) and returns per-date
+    stats. Missing files are handled gracefully. The spot proxy stats are
+    kept alongside the option-premium simulation fields (gross/net P&L, fees,
+    slippage, option stop) so old ledgers keep working.
     """
-    result = {
-        "signals": 0,
-        "entries": 0,
-        "stops": 0,
-        "eod_exits": 0,
-        "net_r": None,
-        "net_pts": 0.0,
-        "wins": 0,
-        "losses": 0,
-        "by_index": {},
-    }
+    def _blank_bucket() -> dict:
+        return {
+            "signals": 0,
+            "entries": 0,
+            "stops": 0,
+            "eod_exits": 0,
+            "premium_stops": 0,
+            "option_entries": 0,
+            "option_wins": 0,
+            "option_losses": 0,
+            "option_net_pnl": 0.0,
+            "option_gross_pnl": 0.0,
+            "option_fees": 0.0,
+            "option_slippage_cost": 0.0,
+            "option_net_r": None,
+            "net_r": None,
+            "net_pts": 0.0,
+            "wins": 0,
+            "losses": 0,
+        }
+
+    def _apply_option_stats(dst: dict, frame) -> None:
+        if frame is None or len(frame) == 0:
+            return
+        if "option_status" in frame.columns:
+            ok = frame["option_status"].astype(str) == "ok"
+            dst["option_entries"] += int(ok.sum())
+        if "net_pnl" in frame.columns:
+            net = pd.to_numeric(frame["net_pnl"], errors="coerce").dropna()
+            if len(net) > 0:
+                dst["option_net_pnl"] += float(net.sum())
+                dst["option_wins"] += int((net > 0).sum())
+                dst["option_losses"] += int((net < 0).sum())
+        for key, col in (("option_gross_pnl", "gross_pnl"),
+                         ("option_fees", "fees"),
+                         ("option_slippage_cost", "slippage_cost")):
+            if col in frame.columns:
+                vals = pd.to_numeric(frame[col], errors="coerce").dropna()
+                if len(vals) > 0:
+                    dst[key] += float(vals.sum())
+        if "option_net_r" in frame.columns:
+            rv = pd.to_numeric(frame["option_net_r"],
+                               errors="coerce").dropna()
+            if len(rv) > 0:
+                dst["option_net_r"] = (dst["option_net_r"] or 0.0) + float(
+                    rv.sum())
+
+    result = _blank_bucket()
+    result["by_index"] = {}
+
     sig = _read_csv(signals_csv)
     if sig is not None and not sig.empty and "signal_time" in sig.columns:
         s = sig.copy()
@@ -197,9 +238,7 @@ def fg_shadow_daily(signals_csv: Path, trades_csv: Path,
         result["signals"] = int(len(s))
         if len(s) > 0 and "index" in s.columns:
             for idx in s["index"].unique():
-                result["by_index"].setdefault(str(idx), {
-                    "signals": 0, "entries": 0, "stops": 0, "eod_exits": 0,
-                    "net_r": None, "net_pts": 0.0, "wins": 0, "losses": 0})
+                result["by_index"].setdefault(str(idx), _blank_bucket())
                 result["by_index"][str(idx)]["signals"] += int(
                     (s["index"] == idx).sum())
 
@@ -211,16 +250,18 @@ def fg_shadow_daily(signals_csv: Path, trades_csv: Path,
         result["entries"] = int(len(t))
         if len(t) > 0 and "index" in t.columns:
             for idx in t["index"].unique():
-                result["by_index"].setdefault(str(idx), {
-                    "signals": 0, "entries": 0, "stops": 0, "eod_exits": 0,
-                    "net_r": None, "net_pts": 0.0, "wins": 0, "losses": 0})
+                result["by_index"].setdefault(str(idx), _blank_bucket())
                 result["by_index"][str(idx)]["entries"] += int(
                     (t["index"] == idx).sum())
         if len(t) > 0 and "exit_reason" in t.columns:
             ex = t.dropna(subset=["exit_reason"])
-            ex = ex[ex["exit_reason"].astype(str) != ""]
-            result["stops"] = int((ex["exit_reason"] == "STOP").sum())
-            result["eod_exits"] = int((ex["exit_reason"] == "EOD").sum())
+            ex_reason = ex["exit_reason"].astype(str)
+            ex_reason = ex_reason[ex_reason != ""]
+            result["stops"] = int((ex_reason == "STOP").sum())
+            result["eod_exits"] = int((ex_reason == "EOD").sum())
+            result["premium_stops"] = int(
+                (ex_reason == "PREMIUM_STOP").sum())
+        _apply_option_stats(result, t)
         if len(t) > 0 and "r_multiple" in t.columns:
             t["r_multiple"] = pd.to_numeric(t["r_multiple"], errors="coerce")
             valid = t["r_multiple"].dropna()
@@ -233,26 +274,26 @@ def fg_shadow_daily(signals_csv: Path, trades_csv: Path,
                 result["losses"] = int((valid < 0).sum())
                 for idx in t["index"].unique():
                     sub = t[t["index"] == idx]
+                    bi = result["by_index"].setdefault(
+                        str(idx), _blank_bucket())
                     sub_valid = sub["r_multiple"].dropna()
                     if len(sub_valid) > 0:
-                        bi = result["by_index"].setdefault(str(idx), {
-                            "signals": 0, "entries": 0, "stops": 0,
-                            "eod_exits": 0, "net_r": None, "net_pts": 0.0,
-                            "wins": 0, "losses": 0})
                         bi["net_r"] = float(sub_valid.sum())
                         bi["net_pts"] = float(
                             pd.to_numeric(sub.get("move_pts", 0),
                                           errors="coerce").fillna(0.0).sum())
                         bi["wins"] = int((sub_valid > 0).sum())
                         bi["losses"] = int((sub_valid < 0).sum())
-                        if "exit_reason" in sub.columns:
-                            sub_ex = sub.dropna(subset=["exit_reason"])
-                            sub_ex = sub_ex[sub_ex["exit_reason"].astype(
-                                str) != ""]
-                            bi["stops"] = int(
-                                (sub_ex["exit_reason"] == "STOP").sum())
-                            bi["eod_exits"] = int(
-                                (sub_ex["exit_reason"] == "EOD").sum())
+                    if "exit_reason" in sub.columns:
+                        sub_ex = sub.dropna(subset=["exit_reason"])
+                        sub_ex = sub_ex[sub_ex["exit_reason"].astype(
+                            str) != ""]
+                        sub_reason = sub_ex["exit_reason"].astype(str)
+                        bi["stops"] = int((sub_reason == "STOP").sum())
+                        bi["eod_exits"] = int((sub_reason == "EOD").sum())
+                        bi["premium_stops"] = int(
+                            (sub_reason == "PREMIUM_STOP").sum())
+                    _apply_option_stats(bi, sub)
 
     return result
 
@@ -2032,21 +2073,46 @@ def build_report(target_date: date) -> str:
         line("  No failed-gap shadow signals or trades today.")
     else:
         line(f"  Signals: {fg['signals']}  |  Entries: {fg['entries']}  |  "
-             f"Stops: {fg['stops']}  |  EOD exits: {fg['eod_exits']}")
+             f"Stops: {fg['stops']}  |  Premium stops: {fg['premium_stops']}  |  "
+             f"EOD exits: {fg['eod_exits']}")
         if fg["net_r"] is not None:
-            line(f"  Net R: {fg['net_r']:+.2f}R  |  Net pts: {fg['net_pts']:+.2f}  |  "
+            line(f"  Spot proxy: Net R {fg['net_r']:+.2f}R  |  "
+                 f"Net pts {fg['net_pts']:+.2f}  |  "
                  f"Wins: {fg['wins']}  Losses: {fg['losses']}")
+        if fg["option_entries"] > 0:
+            opt_r = (f"{fg['option_net_r']:+.2f}R"
+                     if fg["option_net_r"] is not None else "n/a")
+            line(f"  Option sim: entries={fg['option_entries']}  |  "
+                 f"Net Rs.{fg['option_net_pnl']:+,.2f}  |  "
+                 f"Gross Rs.{fg['option_gross_pnl']:+,.2f}  |  "
+                 f"Fees Rs.{fg['option_fees']:,.2f}  |  "
+                 f"Slip Rs.{fg['option_slippage_cost']:,.2f}  |  "
+                 f"Wins: {fg['option_wins']}  Losses: {fg['option_losses']}  |  "
+                 f"Net R {opt_r}")
+        else:
+            line("  Option sim: no option-resolved entries today (see "
+                 "option_status in the ledger).")
         for idx in sorted(fg["by_index"]):
             bi = fg["by_index"][idx]
-            line(f"  {idx}: signals={bi['signals']} entries={bi['entries']} "
-                 f"stops={bi['stops']} eod={bi['eod_exits']} "
-                 f"net_r={bi['net_r']:+.2f}R" if bi["net_r"] is not None else
-                 f"  {idx}: signals={bi['signals']} entries={bi['entries']} "
-                 f"stops={bi['stops']} eod={bi['eod_exits']} net_r=n/a")
+            base_txt = (f"  {idx}: signals={bi['signals']} entries={bi['entries']} "
+                        f"stops={bi['stops']} prem_stops={bi['premium_stops']} "
+                        f"eod={bi['eod_exits']}")
+            if bi["net_r"] is not None:
+                base_txt += f" net_r={bi['net_r']:+.2f}R"
+            else:
+                base_txt += " net_r=n/a"
+            if bi["option_entries"] > 0:
+                base_txt += f" opt_net=Rs.{bi['option_net_pnl']:+,.2f}"
+            line(base_txt)
     line("")
-    line("  Caveat: underlying spot proxy only; no option premiums, slippage or")
-    line("  costs. Not a basis to change live gates until 20-30 live days with")
-    line("  positive net expectancy after realistic costs.")
+    line("  Option simulation: ATM CE (long) / PE (short), same DTE floor as")
+    line("  expD; entry = REST LTP + slippage_points, exit = REST LTP -")
+    line("  slippage_points; Zerodha fees included; premium stop = entry x")
+    line("  (1 - sl_pct) checked on 15m closes. Quotes are signal-time/bar-close")
+    line("  samples, not intra-bar option ticks, so fills are approximate.")
+    line("  Historical option data is unavailable, so offline backtests remain")
+    line("  spot-only. Not a basis to change live gates until 20-30 live days")
+    line("  with positive net expectancy after realistic costs.")
     line("")
 
     # ---- 3F. Failed-gap-down fade long shadow arm ----
@@ -2064,22 +2130,46 @@ def build_report(target_date: date) -> str:
         line("  No failed-gap-down long shadow signals or trades today.")
     else:
         line(f"  Signals: {fgd['signals']}  |  Entries: {fgd['entries']}  |  "
-             f"Stops: {fgd['stops']}  |  EOD exits: {fgd['eod_exits']}")
+             f"Stops: {fgd['stops']}  |  Premium stops: {fgd['premium_stops']}  |  "
+             f"EOD exits: {fgd['eod_exits']}")
         if fgd["net_r"] is not None:
-            line(f"  Net R: {fgd['net_r']:+.2f}R  |  "
-                 f"Net pts: {fgd['net_pts']:+.2f}  |  "
+            line(f"  Spot proxy: Net R {fgd['net_r']:+.2f}R  |  "
+                 f"Net pts {fgd['net_pts']:+.2f}  |  "
                  f"Wins: {fgd['wins']}  Losses: {fgd['losses']}")
+        if fgd["option_entries"] > 0:
+            opt_r = (f"{fgd['option_net_r']:+.2f}R"
+                     if fgd["option_net_r"] is not None else "n/a")
+            line(f"  Option sim: entries={fgd['option_entries']}  |  "
+                 f"Net Rs.{fgd['option_net_pnl']:+,.2f}  |  "
+                 f"Gross Rs.{fgd['option_gross_pnl']:+,.2f}  |  "
+                 f"Fees Rs.{fgd['option_fees']:,.2f}  |  "
+                 f"Slip Rs.{fgd['option_slippage_cost']:,.2f}  |  "
+                 f"Wins: {fgd['option_wins']}  Losses: {fgd['option_losses']}  |  "
+                 f"Net R {opt_r}")
+        else:
+            line("  Option sim: no option-resolved entries today (see "
+                 "option_status in the ledger).")
         for idx in sorted(fgd["by_index"]):
             bi = fgd["by_index"][idx]
-            line(f"  {idx}: signals={bi['signals']} entries={bi['entries']} "
-                 f"stops={bi['stops']} eod={bi['eod_exits']} "
-                 f"net_r={bi['net_r']:+.2f}R" if bi["net_r"] is not None else
-                 f"  {idx}: signals={bi['signals']} entries={bi['entries']} "
-                 f"stops={bi['stops']} eod={bi['eod_exits']} net_r=n/a")
+            base_txt = (f"  {idx}: signals={bi['signals']} entries={bi['entries']} "
+                        f"stops={bi['stops']} prem_stops={bi['premium_stops']} "
+                        f"eod={bi['eod_exits']}")
+            if bi["net_r"] is not None:
+                base_txt += f" net_r={bi['net_r']:+.2f}R"
+            else:
+                base_txt += " net_r=n/a"
+            if bi["option_entries"] > 0:
+                base_txt += f" opt_net=Rs.{bi['option_net_pnl']:+,.2f}"
+            line(base_txt)
     line("")
-    line("  Caveat: underlying spot proxy only; no option premiums, slippage or")
-    line("  costs. Not a basis to change live gates until 20-30 live days with")
-    line("  positive net expectancy after realistic costs.")
+    line("  Option simulation: ATM CE (long) / PE (short), same DTE floor as")
+    line("  expD; entry = REST LTP + slippage_points, exit = REST LTP -")
+    line("  slippage_points; Zerodha fees included; premium stop = entry x")
+    line("  (1 - sl_pct) checked on 15m closes. Quotes are signal-time/bar-close")
+    line("  samples, not intra-bar option ticks, so fills are approximate.")
+    line("  Historical option data is unavailable, so offline backtests remain")
+    line("  spot-only. Not a basis to change live gates until 20-30 live days")
+    line("  with positive net expectancy after realistic costs.")
     line("")
 
     # ---- Insights ----
